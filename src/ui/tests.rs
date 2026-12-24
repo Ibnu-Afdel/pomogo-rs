@@ -132,3 +132,124 @@ fn a_deep_focus_note_is_kept_when_the_last_segment_was_skipped() {
     assert_eq!(work[0].duration_secs, 10 * 60);
     assert_eq!(work[0].note.as_deref(), Some("stopped early"));
 }
+
+/// Quits `t` as `q` does, then opens a new PomoGo on the same state file
+/// and database after `closed_for`, as if the first one had exited.
+fn quit_and_reopen(t: TestApp, closed_for: Duration) -> TestApp {
+    let TestApp { mut app, _dir: dir } = t;
+    app.persist_on_quit();
+    // The test process is still alive; mark the old PomoGo as gone.
+    let mgr = StateManager::in_dir(dir.path().to_path_buf());
+    let mut st = mgr.read().unwrap().unwrap();
+    st.pid = 0;
+    std::fs::write(&mgr.state_path, serde_json::to_string(&st).unwrap()).unwrap();
+
+    let mut clock = app.clock.clone();
+    clock.advance(closed_for);
+    let now = crate::timer::Clock::now(&clock);
+    let store = app.db_store.take();
+    let cfg = app.cfg.clone();
+    let pending = crate::restore::can_restore_from(&mgr, now);
+    let app = App::with_storage(cfg, Some(mgr), store, pending, clock);
+    TestApp { app, _dir: dir }
+}
+
+fn remaining(t: &TestApp) -> Duration {
+    t.app.runner.timer.remaining_time
+}
+
+#[test]
+fn quitting_freezes_the_timer_and_y_resumes_with_the_same_time_left() {
+    let mut t = test_app(test_config());
+    t.key('t');
+    t.type_text("write docs");
+    t.press(KeyCode::Enter);
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(10));
+
+    let mut t = quit_and_reopen(t, Duration::hours(1));
+    assert!(t.app.restore_pending, "restore is offered");
+    // The prompt is on screen for a while before the answer.
+    t.app.tick_second();
+    t.app.write_state();
+    t.key('y');
+
+    assert!(!t.app.restore_pending);
+    assert!(t.app.runner.timer.is_running);
+    assert_eq!(remaining(&t), Duration::minutes(15));
+    assert_eq!(t.app.current_task, "write docs");
+    t.run_for(Duration::minutes(15));
+    let work = t.work_sessions();
+    assert_eq!(work.len(), 1);
+    assert!(work[0].completed);
+    assert_eq!(work[0].duration_secs, 25 * 60);
+    assert_eq!(work[0].task.as_deref(), Some("write docs"));
+}
+
+#[test]
+fn a_paused_session_restores_paused() {
+    let mut t = test_app(test_config());
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(5));
+    t.press(KeyCode::Enter); // pause
+    let mut t = quit_and_reopen(t, Duration::hours(2));
+    t.key('y');
+    assert!(t.app.runner.timer.is_paused);
+    assert_eq!(remaining(&t), Duration::minutes(20));
+    t.press(KeyCode::Enter); // resume
+    t.run_for(Duration::minutes(20));
+    assert_eq!(t.work_sessions().len(), 1);
+}
+
+#[test]
+fn deep_focus_restores_its_mode_block_and_place() {
+    let mut t = test_app(test_config());
+    choose_deep_focus(&mut t, "120m");
+    t.press(KeyCode::Enter);
+    let block_id = t.app.current_block_id;
+    assert!(block_id.is_some());
+    // 25 focus + 5 break + 10 into the second focus segment.
+    t.run_for(Duration::minutes(40));
+
+    let mut t = quit_and_reopen(t, Duration::hours(3));
+    t.key('y');
+    assert_eq!(t.app.selected_mode, crate::session::Mode::Deep);
+    assert_eq!(t.app.current_block_id, block_id);
+    assert_eq!(t.app.runner.block.index, 2);
+    assert_eq!(remaining(&t), Duration::minutes(15));
+    t.run_for(Duration::minutes(15));
+    let work = t.work_sessions();
+    assert_eq!(work.len(), 2);
+    assert_eq!(work[1].block_id, block_id);
+    assert_eq!(work[1].mode.as_deref(), Some("deep"));
+}
+
+#[test]
+fn n_at_the_restore_prompt_still_records_the_minutes_focused() {
+    let mut t = test_app(test_config());
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(10));
+    let mut t = quit_and_reopen(t, Duration::hours(1));
+    t.key('n');
+
+    assert!(!t.app.restore_pending);
+    assert!(!t.app.runner.timer.is_running);
+    let work = t.work_sessions();
+    assert_eq!(work.len(), 1);
+    assert!(!work[0].completed);
+    assert_eq!(work[0].focused_secs(), 10 * 60);
+    assert_eq!(t.app.today_focus(), Duration::minutes(10));
+}
+
+#[test]
+fn restore_is_not_offered_after_twelve_hours() {
+    let mut t = test_app(test_config());
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(10));
+    let t = quit_and_reopen(t, Duration::hours(13));
+    assert!(!t.app.restore_pending);
+    // The ten minutes are still kept.
+    let work = t.work_sessions();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].focused_secs(), 10 * 60);
+}

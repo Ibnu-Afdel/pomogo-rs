@@ -33,7 +33,7 @@ use crate::render::text::clip_visible;
 use crate::render::{
     resolve_effects_name, resolve_layout, resolve_layout_name, DisplayState, Frame, LAYOUT_NAMES,
 };
-use crate::restore::{can_restore, restore_runner, RestoreDurations};
+use crate::restore::{can_restore, frozen_elapsed, restore_runner_from, RestoreDurations};
 use crate::session::{Block, Mode, Runner, RunnerEventType};
 use crate::statefile::{Companion, StateManager};
 use crate::stats::{calculate as calculate_stats, local_midnight_utc};
@@ -261,6 +261,9 @@ impl App {
             break_count: 0,
             goal_reached_notified: false,
         };
+        if !app.restore_pending {
+            app.keep_focus_from_an_old_session();
+        }
         app.refresh_today();
         app.goal_reached_notified = app.daily_goal() > Duration::zero()
             && app.today_focus_done >= app.daily_goal();
@@ -801,40 +804,107 @@ impl App {
 
     fn handle_restore_key(&mut self, key: KeyEvent) -> Result<bool, Box<dyn std::error::Error>> {
         match key.code {
-            KeyCode::Char('y') | KeyCode::Char('Y') => {
-                let durations = RestoreDurations {
-                    quick_work: self.cfg.quick_focus_work_duration_as_duration(),
-                    quick_short_break: self.cfg.quick_focus_short_break_duration_as_duration(),
-                    quick_long_break: self.cfg.quick_focus_long_break_duration_as_duration(),
-                    quick_sessions_before_long_break: self.cfg.quick_focus_sessions_before_long_break(),
-                    quick_auto_advance: self.cfg.quick_focus_auto_advance(),
-                    deep_work: self.cfg.deep_focus_work_duration_as_duration(),
-                    deep_short_break: self.cfg.deep_focus_short_break_duration_as_duration(),
-                    deep_long_break: self.cfg.deep_focus_long_break_duration_as_duration(),
-                    deep_sessions_before_long_break: self.cfg.deep_focus_sessions_before_long_break(),
-                };
-
-                match restore_runner(&durations) {
-                    Ok(r) => {
-                        self.runner = r;
-                        self.restore_pending = false;
-                        self.write_state();
-                    }
-                    Err(e) => {
-                        self.restore_pending = false;
-                        self.set_status(&format!("Restore failed: {}", e));
-                    }
-                }
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => {
-                self.restore_pending = false;
-                self.runner.timer.reset();
-                self.write_state();
-            }
+            KeyCode::Char('y') | KeyCode::Char('Y') => self.restore_saved_session(),
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.discard_saved_session(),
             KeyCode::Char('q') => return Ok(true),
             _ => {}
         }
         Ok(false)
+    }
+
+    fn restore_durations(&self) -> RestoreDurations {
+        RestoreDurations {
+            quick_work: self.cfg.quick_focus_work_duration_as_duration(),
+            quick_short_break: self.cfg.quick_focus_short_break_duration_as_duration(),
+            quick_long_break: self.cfg.quick_focus_long_break_duration_as_duration(),
+            quick_sessions_before_long_break: self.cfg.quick_focus_sessions_before_long_break(),
+            quick_auto_advance: self.cfg.quick_focus_auto_advance(),
+            deep_work: self.cfg.deep_focus_work_duration_as_duration(),
+            deep_short_break: self.cfg.deep_focus_short_break_duration_as_duration(),
+            deep_long_break: self.cfg.deep_focus_long_break_duration_as_duration(),
+            deep_sessions_before_long_break: self.cfg.deep_focus_sessions_before_long_break(),
+        }
+    }
+
+    /// `y`: carry on with the same time left, mode, task and project.
+    fn restore_saved_session(&mut self) {
+        self.restore_pending = false;
+        let Some(mgr) = &self.state_manager else { return };
+        match restore_runner_from(mgr, &self.restore_durations(), self.clock.now()) {
+            Ok((runner, st)) => {
+                self.runner = runner;
+                self.current_task = st.task.unwrap_or_default();
+                self.current_verb_label = get_verb_for_task(&self.current_task);
+                self.current_project_id = st.project_id;
+                self.current_project_name = st.project_name.unwrap_or_default();
+                if self.runner.block.mode == Mode::Deep {
+                    self.selected_mode = Mode::Deep;
+                    self.deep_duration = self.runner.block.planned_total;
+                    self.current_block_id = st.block_id;
+                }
+                self.write_state();
+            }
+            Err(e) => {
+                self.set_status(&format!("Restore failed: {}", e));
+                self.write_state();
+            }
+        }
+    }
+
+    /// `n`: start clean, but keep the minutes already focused.
+    fn discard_saved_session(&mut self) {
+        self.restore_pending = false;
+        self.record_saved_focus();
+        self.runner.timer.reset();
+        self.refresh_today();
+        self.write_state();
+    }
+
+    /// A session left by a PomoGo that quit too long ago to restore still
+    /// keeps the minutes it focused.
+    fn keep_focus_from_an_old_session(&mut self) {
+        let old = self
+            .state_manager
+            .as_ref()
+            .and_then(|m| m.read().ok().flatten())
+            .is_some_and(|st| st.state != "idle" && crate::statefile::is_stale(&st));
+        if old {
+            self.record_saved_focus();
+            self.write_state();
+        }
+    }
+
+    /// Saves the focus time of the session in the state file as a skipped
+    /// focus session, and closes its deep focus block.
+    fn record_saved_focus(&mut self) {
+        let saved = self.state_manager.as_ref().and_then(|m| m.read().ok().flatten());
+        if let Some(st) = saved.filter(|st| st.session_type == "work" && st.state == "work") {
+            let elapsed = frozen_elapsed(&st);
+            if elapsed > Duration::zero() {
+                if let Some(store) = &mut self.db_store {
+                    let started_at = DateTime::from_timestamp(st.started_at, 0)
+                        .unwrap_or_else(|| self.clock.now() - elapsed);
+                    let mut sess = DbSession {
+                        id: 0,
+                        session_type: "work".to_string(),
+                        task: st.task.clone(),
+                        note: None,
+                        started_at,
+                        ended_at: Some(started_at + elapsed),
+                        completed: false,
+                        duration_secs: elapsed.num_seconds(),
+                        project_id: st.project_id,
+                        project_name: st.project_name.clone(),
+                        mode: Some(st.mode.clone()),
+                        block_id: st.block_id,
+                    };
+                    let _ = store.save_session(&mut sess);
+                }
+            }
+            if let (Some(id), Some(store)) = (st.block_id, &self.db_store) {
+                let _ = store.finish_block(id, false, self.clock.now());
+            }
+        }
     }
 
     fn configure_deep_focus(&mut self, total: Duration) {
@@ -1165,6 +1235,11 @@ impl App {
     }
 
     fn write_state(&self) {
+        // Until the restore question is answered, the file still holds the
+        // session to restore; writing now would replace it with this idle one.
+        if self.restore_pending {
+            return;
+        }
         if let Some(mgr) = &self.state_manager {
             let _ = mgr.write_at(
                 self.clock.now(),
