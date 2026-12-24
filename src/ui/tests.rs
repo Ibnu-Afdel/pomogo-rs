@@ -382,3 +382,57 @@ fn with_pause_on_suspend_off_sleep_still_runs_the_clock() {
     assert!(!t.app.runner.timer.is_paused);
     assert_eq!(t.work_sessions().len(), 1);
 }
+
+/// Waits up to two seconds for the hook commands to write `file`.
+fn hook_log(file: &std::path::Path, lines: usize) -> Vec<String> {
+    for _ in 0..40 {
+        let text = std::fs::read_to_string(file).unwrap_or_default();
+        if text.lines().count() >= lines {
+            return text.lines().map(str::to_string).collect();
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    std::fs::read_to_string(file).unwrap_or_default().lines().map(str::to_string).collect()
+}
+
+fn hook_config(file: &std::path::Path) -> Config {
+    let cmd = |name: &str| Some(format!("echo {} >> '{}'", name, file.display()));
+    Config {
+        on_work_start: cmd("work_start"),
+        on_work_end: cmd("work_end"),
+        on_break_start: cmd("break_start"),
+        on_break_end: cmd("break_end"),
+        ..test_config()
+    }
+}
+
+#[test]
+fn end_hooks_run_when_focus_and_breaks_finish_or_are_skipped() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("hooks.log");
+    let mut t = test_app(hook_config(&log));
+    t.press(KeyCode::Enter);
+    assert_eq!(hook_log(&log, 1), ["work_start"]);
+    t.run_for(Duration::minutes(25));
+    assert_eq!(hook_log(&log, 3), ["work_start", "work_end", "break_start"]);
+    t.key('n'); // skip the break
+    assert_eq!(
+        hook_log(&log, 5),
+        ["work_start", "work_end", "break_start", "break_end", "work_start"]
+    );
+    t.key('r'); // reset runs no hook
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(hook_log(&log, 6).len(), 5);
+}
+
+#[test]
+fn the_end_of_deep_focus_runs_the_work_end_hook_only() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("hooks.log");
+    let mut t = test_app(hook_config(&log));
+    choose_deep_focus(&mut t, "30m");
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(30));
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    assert_eq!(hook_log(&log, 3), ["work_start", "work_end"]);
+}

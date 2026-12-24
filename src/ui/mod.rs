@@ -435,8 +435,13 @@ impl App {
                     // Trigger notifications & sounds
                     self.notifier.notify_transition(evt.state, evt.phase);
 
-                    // Run user hook
-                    self.run_hook_for_transition(evt.phase);
+                    // Run user hooks
+                    let started = if evt.event_type == RunnerEventType::BlockEnded {
+                        None
+                    } else {
+                        self.running_phase()
+                    };
+                    self.run_hooks(Some(prev_phase), started);
 
                     if evt.event_type == RunnerEventType::BlockEnded {
                         self.end_deep_block(true);
@@ -544,7 +549,7 @@ impl App {
                     if let Err(e) = self.runner.start(&clock) {
                         self.set_status(e);
                     } else {
-                        self.run_hook_for_transition(self.runner.timer.phase);
+                        self.run_hooks(None, Some(self.runner.timer.phase));
                         self.write_state();
                     }
                 }
@@ -573,6 +578,12 @@ impl App {
 
                     let (evt, _ok) = self.runner.skip(&clock);
                     self.record_session(prev_phase, started_at, self.clock.now(), false, spent);
+                    let started = if evt.event_type == RunnerEventType::BlockEnded {
+                        None
+                    } else {
+                        self.running_phase()
+                    };
+                    self.run_hooks(Some(prev_phase), started);
                     self.refresh_today();
                     if evt.event_type != RunnerEventType::BlockEnded && self.runner.timer.phase != SessionPhase::Work {
                         self.begin_break();
@@ -1376,20 +1387,38 @@ impl App {
         let _ = stdout().flush();
     }
 
-    fn run_hook_for_transition(&self, phase: SessionPhase) {
-        let hook_cmd = match phase {
-            SessionPhase::Work => &self.cfg.on_work_start,
-            SessionPhase::ShortBreak | SessionPhase::LongBreak => &self.cfg.on_break_start,
-        };
-
-        if let Some(cmd_str) = hook_cmd {
-            if !cmd_str.trim().is_empty() {
-                let cmd_owned = cmd_str.clone();
-                std::thread::spawn(move || {
-                    let _ = Command::new("sh").args(["-c", &cmd_owned]).spawn();
-                });
-            }
+    /// Runs the user's hooks for a change of segment: the end hook of the
+    /// segment that `ended`, then the start hook of the one that `started`.
+    /// They run in that order on a background thread, so a slow hook never
+    /// holds up the timer. Reset and quit run no hooks.
+    fn run_hooks(&self, ended: Option<SessionPhase>, started: Option<SessionPhase>) {
+        let end_hook = ended.and_then(|p| match p {
+            SessionPhase::Work => self.cfg.on_work_end.clone(),
+            SessionPhase::ShortBreak | SessionPhase::LongBreak => self.cfg.on_break_end.clone(),
+        });
+        let start_hook = started.and_then(|p| match p {
+            SessionPhase::Work => self.cfg.on_work_start.clone(),
+            SessionPhase::ShortBreak | SessionPhase::LongBreak => self.cfg.on_break_start.clone(),
+        });
+        let cmds: Vec<String> = [end_hook, start_hook]
+            .into_iter()
+            .flatten()
+            .filter(|c| !c.trim().is_empty())
+            .collect();
+        if cmds.is_empty() {
+            return;
         }
+        std::thread::spawn(move || {
+            for cmd in cmds {
+                let _ = Command::new("sh").args(["-c", &cmd]).status();
+            }
+        });
+    }
+
+    /// The phase that is now running, for start hooks; none while waiting
+    /// for a key (autopilot off) or after a block ended.
+    fn running_phase(&self) -> Option<SessionPhase> {
+        self.runner.timer.is_running.then_some(self.runner.timer.phase)
     }
 
     fn render_frame(&mut self, out: &mut std::io::Stdout) -> Result<(), std::io::Error> {
