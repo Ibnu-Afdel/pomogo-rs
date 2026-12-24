@@ -37,7 +37,7 @@ use crate::restore::{can_restore, frozen_elapsed, restore_runner_from, RestoreDu
 use crate::session::{Block, Mode, Runner, RunnerEventType};
 use crate::statefile::{Companion, StateManager};
 use crate::stats::{calculate as calculate_stats, local_midnight_utc};
-use crate::store::models::{BlockStore, DbSession};
+use crate::store::models::{BlockStore, DbSession, Project};
 use crate::store::Store;
 use crate::theme::omarchy::omarchy_colors_mtime;
 use crate::theme::{self, Theme};
@@ -780,14 +780,7 @@ impl App {
                         self.write_state();
                     }
                     InputMode::ProjectInput => {
-                        self.current_project_name = text.clone();
-                        if let Some(store) = &self.db_store {
-                            if let Ok(Some(p)) = store.get_project_by_name(&text) {
-                                self.current_project_id = Some(p.id);
-                            } else {
-                                self.current_project_id = None;
-                            }
-                        }
+                        self.set_project_by_name(&text);
                         self.write_state();
                     }
                     InputMode::NoteInput => {
@@ -1643,12 +1636,35 @@ impl App {
         )
     }
 
-    pub fn set_project_by_name(&mut self, project: &str) {
-        self.current_project_name = project.to_string();
-        if let Some(store) = &self.db_store {
-            if let Ok(Some(p)) = store.get_project_by_name(project) {
-                self.current_project_id = Some(p.id);
+    /// Uses the project called `name`, creating it if it doesn't exist yet,
+    /// so its sessions are saved under it. An empty name clears the project.
+    pub fn set_project_by_name(&mut self, name: &str) {
+        let name = name.trim();
+        self.current_project_name = name.to_string();
+        self.current_project_id = None;
+        if name.is_empty() {
+            return;
+        }
+        let Some(store) = &mut self.db_store else { return };
+        match store.get_project_by_name(name) {
+            Ok(Some(p)) => self.current_project_id = Some(p.id),
+            Ok(None) => {
+                let mut p = Project {
+                    id: 0,
+                    name: name.to_string(),
+                    color: String::new(),
+                    archived: false,
+                    icon: String::new(),
+                };
+                match store.create_project(&mut p) {
+                    Ok(()) => {
+                        self.current_project_id = Some(p.id);
+                        self.set_status(&format!("New project: {}", name));
+                    }
+                    Err(e) => self.set_status(&format!("Project not saved: {}", e)),
+                }
             }
+            Err(e) => self.set_status(&format!("Project not saved: {}", e)),
         }
     }
 }

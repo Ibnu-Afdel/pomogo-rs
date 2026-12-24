@@ -475,3 +475,46 @@ fn the_normal_focus_recap_counts_the_cycle() {
     assert_eq!(recap.breaks, 2);
     assert_eq!(recap.pauses, 0);
 }
+
+#[test]
+fn a_new_project_typed_with_p_is_created_and_used() {
+    let mut t = test_app(test_config());
+    t.key('p');
+    t.type_text("Rust CLI");
+    t.press(KeyCode::Enter);
+
+    let store = t.app.db_store.as_ref().unwrap();
+    let project = store.get_project_by_name("Rust CLI").unwrap().expect("project created");
+    assert_eq!(t.app.current_project_id, Some(project.id));
+
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(25));
+    assert_eq!(t.work_sessions()[0].project_name.as_deref(), Some("Rust CLI"));
+}
+
+#[test]
+fn a_project_given_on_the_command_line_is_created_once() {
+    let mut t = test_app(test_config());
+    // `--project` and `pomogo start <name>` both end up here.
+    t.app.set_project_by_name("Thesis");
+    let first = t.app.current_project_id;
+    assert!(first.is_some());
+    t.app.set_project_by_name("Thesis");
+    assert_eq!(t.app.current_project_id, first);
+    let all = t.app.db_store.as_ref().unwrap().get_projects().unwrap();
+    assert_eq!(all.iter().filter(|p| p.name == "Thesis").count(), 1);
+}
+
+#[test]
+fn clearing_the_project_name_clears_the_project() {
+    let mut t = test_app(test_config());
+    t.app.set_project_by_name("Thesis");
+    t.key('p');
+    t.press(KeyCode::Backspace);
+    for _ in 0.."Thesis".len() {
+        t.press(KeyCode::Backspace);
+    }
+    t.press(KeyCode::Enter);
+    assert_eq!(t.app.current_project_id, None);
+    assert_eq!(t.app.current_project_name, "");
+}
