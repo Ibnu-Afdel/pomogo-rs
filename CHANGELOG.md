@@ -1,5 +1,45 @@
 # Changelog
 
+## 4.1.0 (unreleased)
+
+This release is about trust: PomoGo should never lose or miscount your
+focus time. No new themes, layouts or features.
+
+- Fixed: restore didn't work. The saved session was overwritten before you
+  could answer, deep focus came back in the wrong mode, and the time PomoGo
+  was closed counted as focus. Now quitting stops the clock; `y` carries on
+  with the same time left, mode, block, task and project, and `n` still
+  records the minutes you focused. Restore is offered for 12 hours.
+- Fixed: the config written by `pomogo setup` put notifications, sound,
+  pause on lock, notes, looks and hooks under `[wellness]`, where they were
+  ignored. Old files with this mistake keep working and aren't rewritten.
+- Fixed: one mistake in config.toml silently reset every setting. PomoGo
+  now refuses to start and names the problem and its line; unknown setting
+  names get a warning with the likely right name.
+- Fixed: minutes focused before a skip or a reset were left out of today,
+  the week, lifetime, the daily goal and reports. Seconds are added up
+  before rounding. Session counts and streaks still count completed
+  sessions. Old skips never count more than their real start-to-end time.
+- Fixed: saving a deep focus note added a second copy of the session,
+  doubling its time, and a note after a skipped last segment was lost.
+- Fixed: when deep focus ended, PomoGo stuck on BREAK 00:00. It now goes
+  back to READY in normal mode. The `d` menu has "Back to normal focus".
+- Fixed: reset during a break offered a "5-minute focus", started a
+  25-minute one and then skipped the next break. Reset now goes to a clean
+  READY focus and keeps the minutes focused.
+- Fixed: the recap's focus score was always 9, pauses always 0 and deep
+  focus always showed 0 segments. The score is gone; the numbers are real.
+- Fixed: a new project typed with `p`, `--project` or `pomogo start <name>`
+  was shown but never saved. It is now created.
+- Fixed: `pause_on_suspend` did nothing, so laptop sleep counted as focus.
+- Fixed: theme, layout, effect and sound changes were lost on quit. They
+  are saved to config.toml, keeping your comments.
+- Fixed: the stats screen read the whole database on every redraw, and the
+  screen was redrawn far more often than needed.
+- Fixed: `on_work_end` and `on_break_end` never ran, and `pomogo report
+  --end DATE` left out that day and used UTC instead of local dates
+  (`pomogo export` too).
+
 ## 4.0.2
 
 - Fixed: clicking the Omarchy widget opened a second PomoGo when the first
