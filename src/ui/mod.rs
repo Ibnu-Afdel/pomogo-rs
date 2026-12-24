@@ -1225,7 +1225,10 @@ impl App {
 
     /// Shows a config warning long enough to read at startup.
     pub fn show_startup_warning(&mut self, msg: &str) {
-        self.status_message = format!("config: {}", msg);
+        // The full text (with the suggested name) is on stderr and in
+        // `pomogo doctor`; keep the on-screen line short enough to fit.
+        let short = msg.split(" is ignored").next().unwrap_or(msg);
+        self.status_message = format!("config: {}", short);
         self.status_clear_at = Some(Instant::now() + StdDuration::from_secs(10));
     }
 
