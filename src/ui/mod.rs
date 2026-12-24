@@ -22,7 +22,7 @@ use notify_rust::Urgency;
 use signal_hook::consts::{SIGHUP, SIGINT, SIGTERM, SIGUSR1, SIGUSR2};
 use signal_hook::flag as signal_flag;
 
-use crate::config::{db_file_path, Config};
+use crate::config::{db_file_path, save_string_setting, Config};
 use crate::devinfo::{find_git_branch, get_tmux_session};
 use crate::integrations::is_session_locked;
 use crate::notify::{sound_profiles, Notifier};
@@ -685,7 +685,12 @@ impl App {
                     self.cfg.sound_start_event = p.start_event.to_string();
                     self.cfg.sound_end_event = p.end_event.to_string();
                     self.notifier.set_sound_events(p.start_event.to_string(), p.end_event.to_string());
-                    self.set_status(&format!("Sound: {}", p.name));
+                    let saved = save_string_setting("sound_start_event", p.start_event)
+                        .and_then(|_| save_string_setting("sound_end_event", p.end_event));
+                    match saved {
+                        Ok(()) => self.set_status(&format!("Sound: {}", p.name)),
+                        Err(e) => self.set_status(&format!("Sound: {} (not saved: {})", p.name, e)),
+                    }
                     self.input_mode = InputMode::None;
                 }
             }
@@ -937,7 +942,8 @@ impl App {
             self.current_theme_name = all.first().cloned().unwrap_or_else(|| "tokyo-night".to_string());
         }
         self.theme = theme::get(&self.current_theme_name);
-        self.set_status(&format!("Theme: {}", self.current_theme_name));
+        let name = self.current_theme_name.clone();
+        self.save_look("Theme", "theme", &name);
     }
 
     fn cycle_layout(&mut self) {
@@ -948,7 +954,8 @@ impl App {
         } else {
             self.current_layout_name = "focus".to_string();
         }
-        self.set_status(&format!("Layout: {}", self.current_layout_name));
+        let name = self.current_layout_name.clone();
+        self.save_look("Layout", "layout", &name);
     }
 
     fn cycle_effects(&mut self) {
@@ -959,7 +966,17 @@ impl App {
         } else {
             self.current_effects_name = "none".to_string();
         }
-        self.set_status(&format!("Effects: {}", self.current_effects_name));
+        let name = self.current_effects_name.clone();
+        self.save_look("Effects", "effects", &name);
+    }
+
+    /// Applies a look change and saves it to config.toml so it survives a
+    /// restart.
+    fn save_look(&mut self, label: &str, key: &str, value: &str) {
+        match save_string_setting(key, value) {
+            Ok(()) => self.set_status(&format!("{}: {}", label, value)),
+            Err(e) => self.set_status(&format!("{}: {} (not saved: {})", label, value, e)),
+        }
     }
 
     fn cycle_verb(&mut self) {

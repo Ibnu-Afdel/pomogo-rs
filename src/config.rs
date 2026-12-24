@@ -356,6 +356,56 @@ fn edit_distance(a: &str, b: &str) -> usize {
     prev[b.len()]
 }
 
+/// Sets a string setting in config.toml text and keeps everything else,
+/// comments included. A setting an old config has under `[wellness]` by
+/// mistake is updated where it is, so the file keeps a single value.
+pub fn set_string_setting(content: &str, key: &str, value: &str) -> Result<String, String> {
+    let mut doc: toml_edit::DocumentMut = content.parse().map_err(|e: toml_edit::TomlError| e.to_string())?;
+    let in_root = doc.get(key).is_some_and(|item| item.is_value());
+    let in_wellness = !in_root
+        && MISPLACED_UNDER_WELLNESS.contains(&key)
+        && doc
+            .get("wellness")
+            .and_then(|w| w.as_table())
+            .is_some_and(|w| w.contains_key(key));
+    let table = if in_wellness {
+        doc["wellness"].as_table_mut().expect("checked above")
+    } else {
+        doc.as_table_mut()
+    };
+    match table.get_mut(key).and_then(|item| item.as_value_mut()) {
+        Some(existing) => {
+            // Keep any comment written after the value on the same line.
+            let decor = existing.decor().clone();
+            *existing = toml_edit::Value::from(value);
+            *existing.decor_mut() = decor;
+        }
+        None => {
+            table.insert(key, toml_edit::value(value));
+        }
+    }
+    Ok(doc.to_string())
+}
+
+/// Saves a setting changed in the TUI (theme, layout, effects, sounds) to
+/// config.toml. With no config file yet, writes the default one first.
+pub fn save_string_setting(key: &str, value: &str) -> Result<(), String> {
+    let path = config_file_path();
+    let content = if path.exists() {
+        fs::read_to_string(&path).map_err(|e| format!("failed to read {}: {}", path.display(), e))?
+    } else {
+        config_toml(&SetupChoices::default())
+    };
+    let updated = set_string_setting(&content, key, value)?;
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    }
+    // Write next to the file and rename, so a crash never leaves half a file.
+    let tmp = path.with_extension("toml.tmp");
+    fs::write(&tmp, updated).map_err(|e| format!("failed to write {}: {}", tmp.display(), e))?;
+    fs::rename(&tmp, &path).map_err(|e| format!("failed to save {}: {}", path.display(), e))
+}
+
 pub fn xdg_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         if !dir.is_empty() {
@@ -809,6 +859,30 @@ on_break_start = "echo break"
         assert!(err.contains("clasic"), "{}", err);
         let err = Config::from_toml("work_duration = 25\nwork_duration = 30\n").unwrap_err();
         assert!(err.contains("line 2"), "{}", err);
+    }
+
+    #[test]
+    fn saving_a_look_setting_keeps_comments_and_other_settings() {
+        let text = config_toml(&SetupChoices::default());
+        let saved = set_string_setting(&text, "theme", "nord").unwrap();
+        let saved = set_string_setting(&saved, "layout", "classic").unwrap();
+        let saved = set_string_setting(&saved, "theme", "dracula").unwrap();
+        assert!(saved.contains("# Focus rhythm, in minutes."), "comments kept");
+        assert!(saved.contains("# theme = \"auto\""), "commented examples kept");
+        let cfg = Config::from_toml(&saved).unwrap();
+        assert_eq!(cfg.theme, "dracula");
+        assert_eq!(cfg.layout, "classic");
+        assert_eq!(cfg.wellness, WellnessConfig::default());
+        assert_eq!(saved.matches("theme = \"dracula\"").count(), 1);
+    }
+
+    #[test]
+    fn saving_updates_a_setting_an_old_config_has_under_wellness() {
+        let old = "work_duration = 25\n[wellness]\neyes_minutes = 20\ntheme = \"nord\" # mine\n";
+        let saved = set_string_setting(old, "theme", "dracula").unwrap();
+        assert_eq!(saved.matches("theme").count(), 1, "{}", saved);
+        assert!(saved.contains("# mine"));
+        assert_eq!(Config::from_toml(&saved).unwrap().theme, "dracula");
     }
 
     #[test]
