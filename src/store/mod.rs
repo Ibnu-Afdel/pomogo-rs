@@ -213,6 +213,14 @@ impl Store {
         Ok(())
     }
 
+    /// Sets the note of a session that is already saved.
+    pub fn set_session_note(&self, id: i64, note: Option<&str>) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE sessions SET note = ? WHERE id = ?", params![note, id])
+            .map_err(|e| format!("failed to save note: {}", e))?;
+        Ok(())
+    }
+
     pub fn get_sessions(
         &self,
         start: DateTime<Utc>,

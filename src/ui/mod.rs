@@ -104,7 +104,8 @@ pub struct App {
     pub input_mode: InputMode,
     pub input_text: String,
     pub current_task: String,
-    pub pending_session: Option<DbSession>,
+    /// The work session saved last, so a deep focus note can be added to it.
+    pub last_work_session_id: Option<i64>,
     pub current_project_id: Option<i64>,
     pub current_project_name: String,
     pub suggestions: Vec<String>,
@@ -229,7 +230,7 @@ impl App {
             input_mode: InputMode::None,
             input_text: String::new(),
             current_task,
-            pending_session: None,
+            last_work_session_id: None,
             current_project_id,
             current_project_name,
             suggestions: Vec::new(),
@@ -424,20 +425,6 @@ impl App {
                     if evt.event_type == RunnerEventType::BlockEnded {
                         self.finish_block(true);
                         if self.selected_mode == Mode::Deep && self.cfg.prompt_for_notes {
-                            self.pending_session = Some(DbSession {
-                                id: 0,
-                                session_type: "work".to_string(),
-                                task: Some(self.current_task.clone()),
-                                note: None,
-                                started_at,
-                                ended_at: Some(self.clock.now()),
-                                completed: true,
-                                duration_secs: dur.num_seconds(),
-                                project_id: self.current_project_id,
-                                project_name: Some(self.current_project_name.clone()),
-                                mode: Some("deep".to_string()),
-                                block_id: self.current_block_id,
-                            });
                             self.input_mode = InputMode::NoteInput;
                             self.input_text.clear();
                         } else {
@@ -768,9 +755,14 @@ impl App {
                         self.write_state();
                     }
                     InputMode::NoteInput => {
-                        if let (Some(mut sess), Some(store)) = (self.pending_session.take(), &mut self.db_store) {
-                            sess.note = if text.is_empty() { None } else { Some(text) };
-                            let _ = store.save_session(&mut sess);
+                        // The block's last focus segment is already saved;
+                        // the note belongs on that row, not on a new one.
+                        if let (Some(id), Some(store)) = (self.last_work_session_id, &self.db_store) {
+                            if !text.is_empty() {
+                                if let Err(e) = store.set_session_note(id, Some(&text)) {
+                                    self.set_status(&e);
+                                }
+                            }
                         }
                         self.show_recap_screen();
                         return Ok(false);
@@ -1139,7 +1131,9 @@ impl App {
                 mode: Some(self.runner.block.mode.as_str().to_string()),
                 block_id: self.current_block_id,
             };
-            let _ = store.save_session(&mut sess);
+            if store.save_session(&mut sess).is_ok() && phase == SessionPhase::Work {
+                self.last_work_session_id = Some(sess.id);
+            }
         }
     }
 
