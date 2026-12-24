@@ -518,3 +518,33 @@ fn clearing_the_project_name_clears_the_project() {
     assert_eq!(t.app.current_project_id, None);
     assert_eq!(t.app.current_project_name, "");
 }
+
+#[test]
+fn the_stats_screen_reads_the_database_on_open_and_after_a_change_only() {
+    let mut t = test_app(test_config());
+    t.press(KeyCode::Enter); // start a focus
+    t.press(KeyCode::Tab); // open stats
+    let loads = t.app.stats_loads;
+    for _ in 0..20 {
+        let _ = t.app.compose_frame();
+    }
+    t.run_for(Duration::minutes(1));
+    assert_eq!(t.app.stats_loads, loads, "redraws and ticks reuse the loaded stats");
+
+    t.run_for(Duration::minutes(24)); // the focus is saved
+    assert_eq!(t.app.stats_loads, loads + 1, "reloaded once after the change");
+    let _ = t.app.compose_frame();
+    assert_eq!(t.app.stats_loads, loads + 1);
+}
+
+#[test]
+fn the_screen_is_redrawn_only_when_something_changed() {
+    let mut t = test_app(test_config());
+    let _ = t.app.compose_frame();
+    assert!(!t.app.needs_redraw, "nothing changed since the last frame");
+    t.app.tick_second();
+    assert!(t.app.needs_redraw, "the clock moved");
+    let _ = t.app.compose_frame();
+    t.key('?');
+    assert!(t.app.needs_redraw, "a key was pressed");
+}

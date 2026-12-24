@@ -36,7 +36,7 @@ use crate::render::{
 use crate::restore::{can_restore, frozen_elapsed, restore_runner_from, RestoreDurations};
 use crate::session::{Block, Mode, Runner, RunnerEventType};
 use crate::statefile::{Companion, StateManager};
-use crate::stats::{calculate as calculate_stats, local_midnight_utc};
+use crate::stats::{calculate as calculate_stats, local_midnight_utc, Stats};
 use crate::store::models::{BlockStore, DbSession, Project};
 use crate::store::Store;
 use crate::theme::omarchy::omarchy_colors_mtime;
@@ -107,6 +107,12 @@ pub struct App {
     pub restore_pending: bool,
     pub show_help: bool,
     pub show_stats: bool,
+    /// Stats and sessions for the stats screen, loaded when it opens and
+    /// again after a session is saved, not on every redraw.
+    pub stats_view: Option<(Stats, Vec<DbSession>)>,
+    pub stats_loads: usize,
+    /// Set when something on screen may have changed since the last frame.
+    pub needs_redraw: bool,
     pub status_message: String,
     pub status_clear_at: Option<Instant>,
 
@@ -239,6 +245,9 @@ impl App {
             restore_pending,
             show_help: false,
             show_stats: false,
+            stats_view: None,
+            stats_loads: 0,
+            needs_redraw: true,
             status_message: String::new(),
             status_clear_at: None,
             input_mode: InputMode::None,
@@ -329,6 +338,9 @@ impl App {
             if quit_flag.load(Ordering::Relaxed) {
                 break;
             }
+            if toggle_flag.load(Ordering::Relaxed) || skip_flag.load(Ordering::Relaxed) {
+                self.needs_redraw = true;
+            }
             if toggle_flag.swap(false, Ordering::Relaxed) {
                 let key = if self.runner.timer.is_running { ' ' } else { 's' };
                 self.handle_main_key(KeyEvent::new(KeyCode::Char(key), KeyModifiers::NONE))?;
@@ -342,6 +354,7 @@ impl App {
                 if Instant::now() >= t {
                     self.status_message.clear();
                     self.status_clear_at = None;
+                    self.needs_redraw = true;
                 }
             }
 
@@ -353,16 +366,21 @@ impl App {
                 if locked && self.runner.timer.is_running && !self.runner.timer.is_paused {
                     let _ = self.runner.timer.pause(&clock);
                     self.paused_by_lock = true;
+                    self.needs_redraw = true;
                     self.write_state();
                 } else if !locked && self.paused_by_lock && self.runner.timer.is_paused {
                     let _ = self.runner.timer.resume(&clock);
                     self.paused_by_lock = false;
+                    self.needs_redraw = true;
                     self.write_state();
                 }
             }
 
-            // Render UI
-            self.render_frame(&mut stdout)?;
+            // Render only when something changed: a key, a resize, a tick
+            // (which also moves effect animations) or a status message.
+            if self.needs_redraw {
+                self.render_frame(&mut stdout)?;
+            }
 
             // Event poll
             let timeout = tick_interval
@@ -379,6 +397,7 @@ impl App {
                     CEvent::Resize(cols, rows) => {
                         self.width = cols as usize;
                         self.height = rows as usize;
+                        self.needs_redraw = true;
                     }
                     _ => {}
                 }
@@ -405,6 +424,7 @@ impl App {
     /// Everything that happens once a second: the clock moves on, segments
     /// end, reminders come due.
     pub fn tick_second(&mut self) {
+        self.needs_redraw = true;
         let clock = self.clock.clone();
         let now = clock.now();
         let mono = Duration::from_std(self.last_tick_mono.elapsed()).unwrap_or(Duration::zero());
@@ -472,6 +492,7 @@ impl App {
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool, Box<dyn std::error::Error>> {
+        self.needs_redraw = true;
         // Ctrl+C always quits
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             return Ok(true);
@@ -530,7 +551,12 @@ impl App {
         match key.code {
             KeyCode::Char('q') => return Ok(true),
             KeyCode::Char('?') => self.show_help = true,
-            KeyCode::Tab => self.show_stats = !self.show_stats,
+            KeyCode::Tab => {
+                self.show_stats = !self.show_stats;
+                if self.show_stats {
+                    self.load_stats();
+                }
+            }
             KeyCode::Enter => {
                 // One key for the common path: start when idle, else pause/resume.
                 let next = if self.runner.timer.is_running { ' ' } else { 's' };
@@ -793,6 +819,7 @@ impl App {
                                 }
                             }
                         }
+                        self.stats_changed();
                         // The recap was put together when the block ended.
                         self.input_mode = if self.recap_info.is_some() {
                             InputMode::RecapScreen
@@ -1203,6 +1230,7 @@ impl App {
     }
 
     fn set_status(&mut self, msg: &str) {
+        self.needs_redraw = true;
         self.status_message = msg.to_string();
         self.status_clear_at = Some(Instant::now() + StdDuration::from_secs(2));
     }
@@ -1270,6 +1298,28 @@ impl App {
         }
     }
 
+    fn load_stats(&mut self) {
+        let now = self.clock.now();
+        let sessions = self
+            .db_store
+            .as_ref()
+            .and_then(|s| s.get_sessions(now - Duration::days(365), now + Duration::days(1)).ok())
+            .unwrap_or_default();
+        let stats = calculate_stats(&sessions, Local::now(), None);
+        self.stats_view = Some((stats, sessions));
+        self.stats_loads += 1;
+    }
+
+    /// Sessions changed: reload the stats screen if it is open, and drop the
+    /// loaded copy otherwise so it is fresh next time.
+    fn stats_changed(&mut self) {
+        self.stats_view = None;
+        if self.show_stats {
+            self.load_stats();
+        }
+        self.needs_redraw = true;
+    }
+
     fn record_session(
         &mut self,
         phase: SessionPhase,
@@ -1302,6 +1352,7 @@ impl App {
                 self.last_work_session_id = Some(sess.id);
             }
         }
+        self.stats_changed();
         if phase == SessionPhase::Work {
             self.cycle.focus += duration.max(Duration::zero());
             self.cycle.focus_segments += 1;
@@ -1455,21 +1506,27 @@ impl App {
     }
 
     fn render_frame(&mut self, out: &mut std::io::Stdout) -> Result<(), std::io::Error> {
+        let rendered = self.compose_frame();
+        self.write_frame(out, &rendered)
+    }
+
+    /// The text of the next frame.
+    pub fn compose_frame(&mut self) -> String {
+        self.needs_redraw = false;
+        if self.show_stats && self.stats_view.is_none() {
+            self.load_stats();
+        }
         let frame = Frame {
             width: self.width,
             height: self.height,
         };
 
-        let rendered = if self.restore_pending {
+        if self.restore_pending {
             render_restore_prompt(self.width, self.height, &self.theme)
         } else if self.show_help {
             render_help(self.width, self.height, &self.theme)
-        } else if self.show_stats {
-            let sessions = self.db_store.as_ref().and_then(|s| {
-                s.get_sessions(self.clock.now() - Duration::days(365), self.clock.now() + Duration::days(1)).ok()
-            }).unwrap_or_default();
-            let s = calculate_stats(&sessions, Local::now(), None);
-            render_stats(self.width, self.height, &self.theme, &s, &self.status_message, &sessions)
+        } else if let (true, Some((s, sessions))) = (self.show_stats, &self.stats_view) {
+            render_stats(self.width, self.height, &self.theme, s, &self.status_message, sessions)
         } else {
             match self.input_mode {
                 InputMode::DurationPicker => render_duration_picker(
@@ -1528,8 +1585,10 @@ impl App {
                 }
                 InputMode::None => self.render_timer_layout(&frame),
             }
-        };
+        }
+    }
 
+    fn write_frame(&self, out: &mut std::io::Stdout, rendered: &str) -> Result<(), std::io::Error> {
         // Raw mode does not translate "\n" into "\r\n", so position every row
         // explicitly and clear whatever the previous frame left behind.
         queue!(out, BeginSynchronizedUpdate)?;
