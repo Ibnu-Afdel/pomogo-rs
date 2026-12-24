@@ -259,7 +259,7 @@ fn reset_during_a_break_goes_to_a_clean_ready_focus() {
     let mut t = test_app(test_config());
     t.press(KeyCode::Enter);
     t.run_for(Duration::minutes(25)); // autopilot rolls into the break
-    assert_eq!(t.app.runner.timer.phase, crate::timer::SessionPhase::ShortBreak);
+    assert_eq!(t.app.runner.phase(), crate::timer::SessionPhase::ShortBreak);
     t.run_for(Duration::minutes(2));
     t.key('r');
 
@@ -269,7 +269,7 @@ fn reset_during_a_break_goes_to_a_clean_ready_focus() {
     assert_eq!(remaining(&t), Duration::minutes(25));
     t.run_for(Duration::minutes(25));
     assert_eq!(
-        t.app.runner.timer.phase,
+        t.app.runner.phase(),
         crate::timer::SessionPhase::ShortBreak,
         "the break after the next focus is not skipped"
     );
@@ -303,11 +303,11 @@ fn reset_during_deep_focus_ends_the_block() {
 
 fn assert_ready_for_normal_focus(t: &mut TestApp) {
     assert_eq!(t.app.selected_mode, crate::session::Mode::Quick);
-    assert_eq!(t.app.runner.timer.state, crate::timer::SessionState::Idle);
+    assert_eq!(t.app.runner.state(), crate::timer::SessionState::Idle);
     assert_eq!(t.app.next_up(), "press enter to start a 25-minute focus");
     t.press(KeyCode::Enter);
     assert!(t.app.runner.timer.is_running);
-    assert_eq!(t.app.runner.timer.phase, crate::timer::SessionPhase::Work);
+    assert_eq!(t.app.runner.phase(), crate::timer::SessionPhase::Work);
     assert_eq!(remaining(t), Duration::minutes(25));
 }
 

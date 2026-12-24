@@ -443,7 +443,7 @@ impl App {
             }
 
             if self.runner.timer.is_running && !self.runner.timer.is_paused {
-                let prev_phase = self.runner.timer.phase;
+                let prev_phase = self.runner.phase();
                 let started_at = self.runner.timer.started_at.unwrap_or(clock.now());
                 // Read before tick(): once the segment ends, the block has
                 // already moved on to the next segment's duration.
@@ -567,7 +567,7 @@ impl App {
             KeyCode::Char('y') => self.copy_stats_to_clipboard(),
             KeyCode::Char('s') => {
                 if !self.runner.timer.is_running {
-                    if self.runner.timer.state == SessionState::Idle {
+                    if self.runner.state() == SessionState::Idle {
                         self.cycle = CycleTally::default();
                     }
                     if self.selected_mode == Mode::Deep && self.db_store.is_some() {
@@ -590,7 +590,7 @@ impl App {
                     if let Err(e) = self.runner.start(&clock) {
                         self.set_status(e);
                     } else {
-                        self.run_hooks(None, Some(self.runner.timer.phase));
+                        self.run_hooks(None, Some(self.runner.phase()));
                         self.write_state();
                     }
                 }
@@ -613,7 +613,7 @@ impl App {
             }
             KeyCode::Char('n') => {
                 if self.runner.timer.is_running || self.runner.timer.is_paused {
-                    let prev_phase = self.runner.timer.phase;
+                    let prev_phase = self.runner.phase();
                     let started_at = self.runner.timer.started_at.unwrap_or(clock.now());
                     // A skipped segment counts only the time actually spent.
                     let spent = self.segment_spent();
@@ -627,7 +627,7 @@ impl App {
                     };
                     self.run_hooks(Some(prev_phase), started);
                     self.refresh_today();
-                    if evt.event_type != RunnerEventType::BlockEnded && self.runner.timer.phase != SessionPhase::Work {
+                    if evt.event_type != RunnerEventType::BlockEnded && self.runner.phase() != SessionPhase::Work {
                         self.begin_break();
                     }
 
@@ -913,7 +913,6 @@ impl App {
     fn discard_saved_session(&mut self) {
         self.restore_pending = false;
         self.record_saved_focus();
-        self.runner.timer.reset();
         self.refresh_today();
         self.write_state();
     }
@@ -1006,16 +1005,14 @@ impl App {
             self.cfg.quick_focus_auto_advance(),
         );
         block.session_count = session_count;
-        let mut runner = Runner::new(block);
-        runner.timer.session_count = session_count;
-        runner
+        Runner::new(block)
     }
 
     /// `r`: back to a clean READY focus. Minutes already focused are saved
     /// as a skipped focus session; a deep focus block ends.
     fn reset_to_ready(&mut self) {
         let timer = &self.runner.timer;
-        if timer.is_running && timer.phase == SessionPhase::Work {
+        if timer.is_running && self.runner.phase() == SessionPhase::Work {
             let spent = self.segment_spent();
             if spent > Duration::zero() {
                 let started_at = timer.started_at.unwrap_or(self.clock.now() - spent);
@@ -1054,7 +1051,7 @@ impl App {
     /// that has already elapsed.
     fn today_focus(&self) -> Duration {
         let timer = &self.runner.timer;
-        let running = if timer.is_running && timer.phase == SessionPhase::Work {
+        let running = if timer.is_running && self.runner.phase() == SessionPhase::Work {
             (self.runner.block.current_segment.duration - timer.remaining_time).max(Duration::zero())
         } else {
             Duration::zero()
@@ -1136,12 +1133,12 @@ impl App {
             return format!("press enter to start a {}-minute focus", mins);
         }
         let left = fmt_hm(timer.remaining_time + Duration::seconds(59));
-        let mut parts = vec![match timer.phase {
+        let mut parts = vec![match self.runner.phase() {
             SessionPhase::Work => format!("break in {}", left),
             _ if self.runner.block.auto_advance => format!("focus resumes in {}", left),
             _ => format!("break ends in {}", left),
         }];
-        if timer.phase == SessionPhase::Work {
+        if self.runner.phase() == SessionPhase::Work {
             if let Some((n, due)) = self.wellness.next_due() {
                 if due < timer.remaining_time {
                     parts.push(format!("{} in {}", n.as_str(), fmt_hm(due + Duration::seconds(59))));
@@ -1465,7 +1462,7 @@ impl App {
         }
         let mins = self.runner.timer.remaining_time.num_minutes();
         let secs = self.runner.timer.remaining_time.num_seconds() % 60;
-        let icon = match self.runner.timer.phase {
+        let icon = match self.runner.phase() {
             SessionPhase::Work => "🍅",
             _ => "☕",
         };
@@ -1505,7 +1502,7 @@ impl App {
     /// The phase that is now running, for start hooks; none while waiting
     /// for a key (autopilot off) or after a block ended.
     fn running_phase(&self) -> Option<SessionPhase> {
-        self.runner.timer.is_running.then_some(self.runner.timer.phase)
+        self.runner.timer.is_running.then_some(self.runner.phase())
     }
 
     fn render_frame(&mut self, out: &mut std::io::Stdout) -> Result<(), std::io::Error> {
@@ -1622,7 +1619,7 @@ impl App {
 
         // Before the first start the timer holds no time yet; show the
         // segment that is about to run instead of 00:00.
-        let idle = self.runner.timer.state == SessionState::Idle;
+        let idle = self.runner.state() == SessionState::Idle;
         let segment_remaining = if idle && self.runner.timer.remaining_time <= Duration::zero() {
             self.runner.block.current_segment.duration
         } else {
@@ -1642,7 +1639,7 @@ impl App {
             mode_label: self.current_verb_label.clone(),
             project: self.current_project_name.clone(),
             task: self.current_task.clone(),
-            phase_kind: self.runner.timer.phase,
+            phase_kind: self.runner.phase(),
             segment_remaining,
             block_remaining: if self.runner.block.mode == Mode::Deep {
                 self.runner.block.remaining(segment_remaining)
@@ -1679,7 +1676,7 @@ impl App {
             next_up: self.next_up(),
             nudge: self.nudge.map(|(n, _)| (n.glyph().to_string(), n.title().to_string(), n.message().to_string())),
             break_tip: break_tip(
-                self.runner.timer.phase == SessionPhase::LongBreak,
+                self.runner.phase() == SessionPhase::LongBreak,
                 self.break_count,
             )
             .to_string(),

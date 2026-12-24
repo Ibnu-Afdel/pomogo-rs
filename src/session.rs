@@ -1,4 +1,8 @@
 // Focus session planning and execution coordination.
+//
+// The Block is the one place that knows which segment is current (its
+// phase) and how many focus segments are done. timer::Session only counts
+// the current segment down. Runner puts the two together.
 
 use chrono::Duration;
 use serde::{Deserialize, Serialize};
@@ -18,6 +22,16 @@ impl SegmentKind {
             SegmentKind::Work => "Work",
             SegmentKind::ShortBreak => "Short Break",
             SegmentKind::LongBreak => "Long Break",
+        }
+    }
+}
+
+impl SegmentKind {
+    pub fn phase(self) -> SessionPhase {
+        match self {
+            SegmentKind::Work => SessionPhase::Work,
+            SegmentKind::ShortBreak => SessionPhase::ShortBreak,
+            SegmentKind::LongBreak => SessionPhase::LongBreak,
         }
     }
 }
@@ -201,9 +215,19 @@ impl Block {
         rem
     }
 
+    /// The current segment's phase.
+    pub fn phase(&self) -> SessionPhase {
+        self.current_segment.kind.phase()
+    }
+
+    /// Moves to the next segment. Returns it, and false when a deep focus
+    /// block has no segments left. Finishing a focus segment counts it.
     pub fn advance(&mut self) -> (Segment, bool) {
         self.index += 1;
         if self.mode == Mode::Deep {
+            if self.current_segment.kind == SegmentKind::Work {
+                self.session_count += 1;
+            }
             if self.index >= self.segments.len() {
                 return (self.current_segment.clone(), false);
             }
@@ -260,128 +284,76 @@ pub struct RunnerEvent {
 pub struct Runner {
     pub block: Block,
     pub timer: Session,
+    /// READY: nothing has started since this runner was made.
+    pub ready: bool,
 }
 
 impl Runner {
     pub fn new(block: Block) -> Self {
-        let timer = match block.mode {
-            Mode::Quick => Session::new(
-                block.work_duration,
-                block.short_break_duration,
-                block.long_break_duration,
-                block.sessions_before_long_break,
-            ),
-            Mode::Deep => {
-                let initial_dur = block.current_segment.duration;
-                let mut s = Session::new(
-                    initial_dur,
-                    block.short_break_duration,
-                    block.long_break_duration,
-                    block.sessions_before_long_break,
-                );
-                s.phase = match block.current_segment.kind {
-                    SegmentKind::Work => SessionPhase::Work,
-                    SegmentKind::ShortBreak => SessionPhase::ShortBreak,
-                    SegmentKind::LongBreak => SessionPhase::LongBreak,
-                };
-                s
-            }
-        };
+        let timer = Session::new(block.current_segment.duration);
+        Self { block, timer, ready: true }
+    }
 
-        Self { block, timer }
+    /// The current segment's phase, from the block.
+    pub fn phase(&self) -> SessionPhase {
+        self.block.phase()
+    }
+
+    /// Idle while READY, otherwise the current segment's phase (also while
+    /// a segment waits for Enter with autopilot off).
+    pub fn state(&self) -> SessionState {
+        if self.ready {
+            return SessionState::Idle;
+        }
+        match self.phase() {
+            SessionPhase::Work => SessionState::Work,
+            SessionPhase::ShortBreak => SessionState::ShortBreak,
+            SessionPhase::LongBreak => SessionState::LongBreak,
+        }
     }
 
     pub fn start(&mut self, clock: &dyn Clock) -> Result<(), &'static str> {
-        self.timer.start(clock)
+        self.timer.start(clock)?;
+        self.ready = false;
+        Ok(())
     }
 
     pub fn tick(&mut self, clock: &dyn Clock) -> Option<RunnerEvent> {
         if self.timer.tick(clock) {
-            // Segment ended
-            let (_next_seg, ok) = self.block.advance();
-            if !ok {
-                return Some(RunnerEvent {
-                    event_type: RunnerEventType::BlockEnded,
-                    state: SessionState::Idle,
-                    phase: SessionPhase::Work,
-                });
-            }
-
-            self.sync_timer_with_block();
-            if self.block.auto_advance {
-                let _ = self.timer.start(clock);
-            }
-
-            return Some(RunnerEvent {
-                event_type: RunnerEventType::PhaseChanged,
-                state: self.timer.state,
-                phase: self.timer.phase,
-            });
+            return Some(self.next_segment(clock));
         }
         None
     }
 
+    /// Ends the current segment early. The bool is false when that ended a
+    /// deep focus block.
     pub fn skip(&mut self, clock: &dyn Clock) -> (RunnerEvent, bool) {
-        if self.timer.phase == SessionPhase::Work {
-            self.timer.session_count += 1;
-        }
-        // Without this, start() below refuses ("already running") and the
-        // next segment inherits the skipped one's start and end times.
-        self.timer.stop();
-        let (_next_seg, ok) = self.block.advance();
-        if !ok {
-            self.timer.reset();
-            return (
-                RunnerEvent {
-                    event_type: RunnerEventType::BlockEnded,
-                    state: SessionState::Idle,
-                    phase: SessionPhase::Work,
-                },
-                false,
-            );
-        }
-
-        self.sync_timer_with_block();
-        if self.block.auto_advance {
-            let _ = self.timer.start(clock);
-        }
-
-        (
-            RunnerEvent {
-                event_type: RunnerEventType::PhaseChanged,
-                state: self.timer.state,
-                phase: self.timer.phase,
-            },
-            true,
-        )
+        let evt = self.next_segment(clock);
+        let ok = evt.event_type != RunnerEventType::BlockEnded;
+        (evt, ok)
     }
 
-    pub fn sync_timer_with_block(&mut self) {
-        if self.block.mode == Mode::Deep {
-            self.timer.work_duration = self.block.current_segment.duration;
-            self.timer.remaining_time = self.block.current_segment.duration;
-            self.timer.phase = match self.block.current_segment.kind {
-                SegmentKind::Work => SessionPhase::Work,
-                SegmentKind::ShortBreak => SessionPhase::ShortBreak,
-                SegmentKind::LongBreak => SessionPhase::LongBreak,
+    /// Moves the block on and loads the next segment into the countdown,
+    /// starting it on autopilot.
+    fn next_segment(&mut self, clock: &dyn Clock) -> RunnerEvent {
+        let (next, ok) = self.block.advance();
+        if !ok {
+            self.timer.load(Duration::zero());
+            self.ready = true;
+            return RunnerEvent {
+                event_type: RunnerEventType::BlockEnded,
+                state: SessionState::Idle,
+                phase: SessionPhase::Work,
             };
-            self.timer.state = match self.timer.phase {
-                SessionPhase::Work => SessionState::Work,
-                SessionPhase::ShortBreak => SessionState::ShortBreak,
-                SessionPhase::LongBreak => SessionState::LongBreak,
-            };
-        } else {
-            self.timer.phase = match self.block.current_segment.kind {
-                SegmentKind::Work => SessionPhase::Work,
-                SegmentKind::ShortBreak => SessionPhase::ShortBreak,
-                SegmentKind::LongBreak => SessionPhase::LongBreak,
-            };
-            self.timer.state = match self.timer.phase {
-                SessionPhase::Work => SessionState::Work,
-                SessionPhase::ShortBreak => SessionState::ShortBreak,
-                SessionPhase::LongBreak => SessionState::LongBreak,
-            };
-            self.timer.remaining_time = self.block.current_segment.duration;
+        }
+        self.timer.load(next.duration);
+        if self.block.auto_advance {
+            let _ = self.start(clock);
+        }
+        RunnerEvent {
+            event_type: RunnerEventType::PhaseChanged,
+            state: self.state(),
+            phase: self.phase(),
         }
     }
 }
@@ -424,7 +396,7 @@ mod tests {
         clock.current = t0 + Duration::minutes(10);
         let (_, ok) = runner.skip(&clock);
         assert!(ok);
-        assert_eq!(runner.timer.phase, SessionPhase::ShortBreak);
+        assert_eq!(runner.phase(), SessionPhase::ShortBreak);
         assert!(runner.timer.is_running);
         assert_eq!(runner.timer.started_at, Some(clock.current));
 
@@ -434,7 +406,7 @@ mod tests {
         assert_eq!(runner.timer.remaining_time, Duration::minutes(1));
         clock.current = t0 + Duration::minutes(30);
         assert!(runner.tick(&clock).is_some());
-        assert_eq!(runner.timer.phase, SessionPhase::Work);
+        assert_eq!(runner.phase(), SessionPhase::Work);
     }
 
     #[test]
@@ -444,10 +416,63 @@ mod tests {
         let mut runner = quick_runner(false);
         runner.start(&clock).unwrap();
         runner.skip(&clock);
-        assert_eq!(runner.timer.phase, SessionPhase::ShortBreak);
+        assert_eq!(runner.phase(), SessionPhase::ShortBreak);
         assert!(!runner.timer.is_running);
         runner.start(&clock).unwrap();
         assert_eq!(runner.timer.remaining_time, Duration::minutes(20));
     }
-}
 
+    #[test]
+    fn a_long_break_comes_after_every_nth_focus() {
+        let t0 = chrono::Utc::now();
+        let mut clock = crate::timer::MockClock::new(t0);
+        let mut runner = Runner::new(Block::new_quick(
+            Duration::minutes(25),
+            Duration::minutes(5),
+            Duration::minutes(15),
+            4,
+            true,
+        ));
+        runner.start(&clock).unwrap();
+        let mut breaks = Vec::new();
+        for _ in 0..4 {
+            clock.advance(Duration::minutes(25));
+            runner.tick(&clock).expect("focus ended");
+            breaks.push(runner.phase());
+            clock.advance(runner.block.current_segment.duration);
+            runner.tick(&clock).expect("break ended");
+        }
+        use SessionPhase::*;
+        assert_eq!(breaks, [ShortBreak, ShortBreak, ShortBreak, LongBreak]);
+        assert_eq!(runner.block.session_count, 4);
+        assert_eq!(runner.state(), SessionState::Work);
+    }
+
+    #[test]
+    fn a_deep_block_counts_its_focus_segments_and_ends() {
+        let t0 = chrono::Utc::now();
+        let mut clock = crate::timer::MockClock::new(t0);
+        // 60 minutes: 25 focus, 5 break, 30 focus.
+        let mut runner = Runner::new(Block::new_deep(
+            Duration::minutes(60),
+            Duration::minutes(25),
+            Duration::minutes(5),
+            Duration::minutes(15),
+            4,
+            true,
+        ));
+        assert_eq!(runner.state(), SessionState::Idle);
+        runner.start(&clock).unwrap();
+        for _ in 0..2 {
+            clock.advance(runner.block.current_segment.duration);
+            let evt = runner.tick(&clock).unwrap();
+            assert_eq!(evt.event_type, RunnerEventType::PhaseChanged);
+        }
+        clock.advance(Duration::minutes(30));
+        let evt = runner.tick(&clock).unwrap();
+        assert_eq!(evt.event_type, RunnerEventType::BlockEnded);
+        assert_eq!(runner.block.session_count, 2);
+        assert_eq!(runner.state(), SessionState::Idle);
+        assert!(!runner.timer.is_running);
+    }
+}

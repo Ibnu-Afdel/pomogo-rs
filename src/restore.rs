@@ -9,7 +9,6 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::session::{Block, Mode, Runner, Segment, SegmentKind};
 use crate::statefile::{is_stale, State, StateManager};
-use crate::timer::{SessionPhase, SessionState};
 
 /// How long after quitting the restore question is still asked.
 pub const RESTORE_WINDOW: Duration = Duration::hours(12);
@@ -115,7 +114,6 @@ pub fn restore_runner_from(
             d.quick_sessions_before_long_break,
             d.quick_auto_advance,
         );
-        b.session_count = state.session_count;
         let duration = match kind {
             SegmentKind::Work => d.quick_work,
             SegmentKind::ShortBreak => d.quick_short_break,
@@ -126,33 +124,18 @@ pub fn restore_runner_from(
     };
 
     let mut runner = Runner::new(block);
-    runner.sync_timer_with_block();
+    runner.block.session_count = state.session_count;
+    runner.ready = false;
     let left = frozen_remaining(&state);
     let elapsed = (runner.block.current_segment.duration - left).max(Duration::zero());
     let timer = &mut runner.timer;
-    timer.phase = match kind {
-        SegmentKind::Work => SessionPhase::Work,
-        SegmentKind::ShortBreak => SessionPhase::ShortBreak,
-        SegmentKind::LongBreak => SessionPhase::LongBreak,
-    };
-    timer.state = match kind {
-        SegmentKind::Work => SessionState::Work,
-        SegmentKind::ShortBreak => SessionState::ShortBreak,
-        SegmentKind::LongBreak => SessionState::LongBreak,
-    };
-    timer.session_count = state.session_count;
     timer.is_running = true;
     timer.is_paused = state.paused;
     timer.remaining_time = left;
     // Pretend the segment ran right up to now, so the closed time is skipped.
     timer.started_at = Some(now - elapsed);
-    if state.paused {
-        timer.paused_at = Some(now);
-        timer.ends_at = Some(now + left);
-    } else {
-        timer.paused_at = None;
-        timer.ends_at = Some(now + left);
-    }
+    timer.ends_at = Some(now + left);
+    timer.paused_at = state.paused.then_some(now);
 
     Ok((runner, state))
 }

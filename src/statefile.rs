@@ -130,14 +130,14 @@ impl StateManager {
         let state_val = State {
             version: 2,
             mode: runner.block.mode.as_str().to_string(),
-            state: match runner.timer.state {
+            state: match runner.state() {
                 SessionState::Idle => "idle",
                 SessionState::Work => "work",
                 SessionState::ShortBreak => "short_break",
                 SessionState::LongBreak => "long_break",
             }
             .to_string(),
-            session_type: match runner.timer.phase {
+            session_type: match runner.phase() {
                 SessionPhase::Work => "work",
                 SessionPhase::ShortBreak => "short_break",
                 SessionPhase::LongBreak => "long_break",
@@ -147,7 +147,7 @@ impl StateManager {
             paused: runner.timer.is_paused,
             remaining_secs: remaining.num_seconds(),
             pid: std::process::id(),
-            session_count: runner.timer.session_count,
+            session_count: runner.block.session_count,
             updated_at: now.timestamp(),
             started_at: runner.timer.started_at.map(|t| t.timestamp()).unwrap_or(0),
             total_secs: runner.block.current_segment.duration.num_seconds(),
