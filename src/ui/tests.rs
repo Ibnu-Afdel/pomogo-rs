@@ -300,3 +300,47 @@ fn reset_during_deep_focus_ends_the_block() {
     assert!(last.ended_at.is_some());
     assert_eq!(t.work_sessions()[0].focused_secs(), 5 * 60);
 }
+
+fn assert_ready_for_normal_focus(t: &mut TestApp) {
+    assert_eq!(t.app.selected_mode, crate::session::Mode::Quick);
+    assert_eq!(t.app.runner.timer.state, crate::timer::SessionState::Idle);
+    assert_eq!(t.app.next_up(), "press enter to start a 25-minute focus");
+    t.press(KeyCode::Enter);
+    assert!(t.app.runner.timer.is_running);
+    assert_eq!(t.app.runner.timer.phase, crate::timer::SessionPhase::Work);
+    assert_eq!(remaining(t), Duration::minutes(25));
+}
+
+#[test]
+fn when_deep_focus_ends_it_returns_to_ready_in_normal_mode() {
+    let mut t = test_app(test_config());
+    choose_deep_focus(&mut t, "30m");
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(30));
+    t.press(KeyCode::Enter); // save an empty note
+    t.press(KeyCode::Enter); // close the recap
+    assert_eq!(t.app.input_mode, super::InputMode::None);
+    assert_ready_for_normal_focus(&mut t);
+}
+
+#[test]
+fn when_deep_focus_ends_without_a_note_prompt_it_also_returns_to_ready() {
+    let mut t = test_app(Config { prompt_for_notes: false, ..test_config() });
+    choose_deep_focus(&mut t, "30m");
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(30));
+    t.press(KeyCode::Enter); // close the recap
+    assert_ready_for_normal_focus(&mut t);
+}
+
+#[test]
+fn the_d_menu_can_leave_deep_focus() {
+    let mut t = test_app(test_config());
+    choose_deep_focus(&mut t, "120m");
+    assert_eq!(t.app.selected_mode, crate::session::Mode::Deep);
+    t.key('d');
+    t.key('6');
+    t.press(KeyCode::Enter);
+    assert_eq!(t.app.input_mode, super::InputMode::None);
+    assert_ready_for_normal_focus(&mut t);
+}

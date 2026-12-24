@@ -426,13 +426,7 @@ impl App {
                     self.run_hook_for_transition(evt.phase);
 
                     if evt.event_type == RunnerEventType::BlockEnded {
-                        self.finish_block(true);
-                        if self.selected_mode == Mode::Deep && self.cfg.prompt_for_notes {
-                            self.input_mode = InputMode::NoteInput;
-                            self.input_text.clear();
-                        } else {
-                            self.show_recap_screen();
-                        }
+                        self.end_deep_block(true);
                     } else if self.selected_mode == Mode::Quick && prev_phase == SessionPhase::LongBreak {
                         if self.runner.block.auto_advance {
                             // Autopilot keeps going; don't cover the clock.
@@ -572,13 +566,7 @@ impl App {
                     }
 
                     if evt.event_type == RunnerEventType::BlockEnded {
-                        self.finish_block(false);
-                        if self.selected_mode == Mode::Deep && self.cfg.prompt_for_notes {
-                            self.input_mode = InputMode::NoteInput;
-                            self.input_text.clear();
-                        } else {
-                            self.show_recap_screen();
-                        }
+                        self.end_deep_block(false);
                     } else if self.selected_mode == Mode::Quick && prev_phase == SessionPhase::LongBreak {
                         self.show_recap_screen();
                     }
@@ -625,7 +613,14 @@ impl App {
         Ok(false)
     }
 
+    /// Rows in the `d` menu: four lengths, custom, and while deep focus is
+    /// set up, "Back to normal focus".
+    fn picker_rows(&self) -> usize {
+        if self.selected_mode == Mode::Deep { 6 } else { 5 }
+    }
+
     fn handle_duration_picker_key(&mut self, key: KeyEvent) -> Result<bool, Box<dyn std::error::Error>> {
+        let rows = self.picker_rows();
         match key.code {
             KeyCode::Char('q') => return Ok(true),
             KeyCode::Esc => self.input_mode = InputMode::None,
@@ -633,18 +628,28 @@ impl App {
             KeyCode::Char('2') => self.selected_duration_idx = 1,
             KeyCode::Char('3') => self.selected_duration_idx = 2,
             KeyCode::Char('4') => self.selected_duration_idx = 3,
+            KeyCode::Char('5') => self.selected_duration_idx = 4,
+            KeyCode::Char('6') if rows == 6 => self.selected_duration_idx = 5,
             KeyCode::Up | KeyCode::Char('k') => {
                 if self.selected_duration_idx == 0 {
-                    self.selected_duration_idx = 4;
+                    self.selected_duration_idx = rows - 1;
                 } else {
                     self.selected_duration_idx -= 1;
                 }
             }
             KeyCode::Down | KeyCode::Char('j') | KeyCode::Tab => {
-                self.selected_duration_idx = (self.selected_duration_idx + 1) % 5;
+                self.selected_duration_idx = (self.selected_duration_idx + 1) % rows;
             }
             KeyCode::Enter => {
-                if self.selected_duration_idx <= 3 {
+                if self.selected_duration_idx >= rows {
+                    self.selected_duration_idx = 1;
+                }
+                if self.selected_duration_idx == 5 {
+                    self.leave_deep_focus();
+                    self.selected_duration_idx = 1;
+                    self.input_mode = InputMode::None;
+                    self.set_status("Back to normal focus");
+                } else if self.selected_duration_idx <= 3 {
                     self.deep_duration = preset_duration(self.selected_duration_idx);
                     self.configure_deep_focus(self.deep_duration);
                     self.input_mode = InputMode::None;
@@ -755,7 +760,12 @@ impl App {
                                 }
                             }
                         }
-                        self.show_recap_screen();
+                        // The recap was put together when the block ended.
+                        self.input_mode = if self.recap_info.is_some() {
+                            InputMode::RecapScreen
+                        } else {
+                            InputMode::None
+                        };
                         return Ok(false);
                     }
                     _ => {}
@@ -1249,6 +1259,28 @@ impl App {
         }
     }
 
+    /// A deep focus block is over (finished or its last segment skipped):
+    /// close it, ask for a note or show the recap, and go back to READY in
+    /// normal mode so Enter starts an ordinary focus.
+    fn end_deep_block(&mut self, completed: bool) {
+        self.finish_block(completed);
+        self.show_recap_screen();
+        let ask_for_note = self.cfg.prompt_for_notes;
+        self.leave_deep_focus();
+        if ask_for_note {
+            self.input_mode = InputMode::NoteInput;
+            self.input_text.clear();
+        }
+    }
+
+    /// Back to normal focus, READY to start.
+    fn leave_deep_focus(&mut self) {
+        self.runner = self.new_quick_runner(0);
+        self.selected_mode = Mode::Quick;
+        self.current_block_id = None;
+        self.write_state();
+    }
+
     fn show_recap_screen(&mut self) {
         let sessions = self.db_store.as_ref().and_then(|s| {
             s.get_sessions(self.clock.now() - Duration::days(365), self.clock.now() + Duration::days(1)).ok()
@@ -1351,6 +1383,7 @@ impl App {
                     &self.theme,
                     self.selected_duration_idx,
                     &self.cfg,
+                    self.selected_mode == Mode::Deep,
                 ),
                 InputMode::SoundPicker => {
                     render_sound_picker(self.width, self.height, &self.theme, self.selected_sound_idx, &sound_profiles())
