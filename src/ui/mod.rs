@@ -562,13 +562,7 @@ impl App {
                     let prev_phase = self.runner.timer.phase;
                     let started_at = self.runner.timer.started_at.unwrap_or(clock.now());
                     // A skipped segment counts only the time actually spent.
-                    let timer = &self.runner.timer;
-                    let left = match timer.ends_at {
-                        Some(ends) if !timer.is_paused => ends - self.clock.now(),
-                        _ => timer.remaining_time,
-                    };
-                    let spent = (self.runner.block.current_segment.duration - left)
-                        .max(Duration::zero());
+                    let spent = self.segment_spent();
 
                     let (evt, _ok) = self.runner.skip(&clock);
                     self.record_session(prev_phase, started_at, self.clock.now(), false, spent);
@@ -592,13 +586,7 @@ impl App {
                     self.write_state();
                 }
             }
-            KeyCode::Char('r') => {
-                self.runner.timer.reset();
-                self.finish_block(false);
-                if let Some(mgr) = &self.state_manager {
-                    let _ = mgr.remove();
-                }
-            }
+            KeyCode::Char('r') => self.reset_to_ready(),
             KeyCode::Char('t') => {
                 self.input_mode = InputMode::TaskInput;
                 self.input_text = self.current_task.clone();
@@ -905,6 +893,52 @@ impl App {
                 let _ = store.finish_block(id, false, self.clock.now());
             }
         }
+    }
+
+    /// Time spent so far in the running segment.
+    fn segment_spent(&self) -> Duration {
+        let timer = &self.runner.timer;
+        let left = match timer.ends_at {
+            Some(ends) if !timer.is_paused => ends - self.clock.now(),
+            _ => timer.remaining_time,
+        };
+        (self.runner.block.current_segment.duration - left).max(Duration::zero())
+    }
+
+    /// A fresh normal (quick) focus cycle that keeps the count of focus
+    /// segments, so long breaks still come at the right time.
+    fn new_quick_runner(&self, session_count: usize) -> Runner {
+        let mut block = Block::new_quick(
+            self.cfg.quick_focus_work_duration_as_duration(),
+            self.cfg.quick_focus_short_break_duration_as_duration(),
+            self.cfg.quick_focus_long_break_duration_as_duration(),
+            self.cfg.quick_focus_sessions_before_long_break(),
+            self.cfg.quick_focus_auto_advance(),
+        );
+        block.session_count = session_count;
+        let mut runner = Runner::new(block);
+        runner.timer.session_count = session_count;
+        runner
+    }
+
+    /// `r`: back to a clean READY focus. Minutes already focused are saved
+    /// as a skipped focus session; a deep focus block ends.
+    fn reset_to_ready(&mut self) {
+        let timer = &self.runner.timer;
+        if timer.is_running && timer.phase == SessionPhase::Work {
+            let spent = self.segment_spent();
+            if spent > Duration::zero() {
+                let started_at = timer.started_at.unwrap_or(self.clock.now() - spent);
+                self.record_session(SessionPhase::Work, started_at, self.clock.now(), false, spent);
+            }
+        }
+        self.finish_block(false);
+        let count = if self.runner.block.mode == Mode::Quick { self.runner.block.session_count } else { 0 };
+        self.runner = self.new_quick_runner(count);
+        self.selected_mode = Mode::Quick;
+        self.current_block_id = None;
+        self.refresh_today();
+        self.write_state();
     }
 
     fn configure_deep_focus(&mut self, total: Duration) {

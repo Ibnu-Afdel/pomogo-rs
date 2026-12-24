@@ -253,3 +253,50 @@ fn restore_is_not_offered_after_twelve_hours() {
     assert_eq!(work.len(), 1);
     assert_eq!(work[0].focused_secs(), 10 * 60);
 }
+
+#[test]
+fn reset_during_a_break_goes_to_a_clean_ready_focus() {
+    let mut t = test_app(test_config());
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(25)); // autopilot rolls into the break
+    assert_eq!(t.app.runner.timer.phase, crate::timer::SessionPhase::ShortBreak);
+    t.run_for(Duration::minutes(2));
+    t.key('r');
+
+    assert!(!t.app.runner.timer.is_running);
+    assert_eq!(t.app.next_up(), "press enter to start a 25-minute focus");
+    t.press(KeyCode::Enter);
+    assert_eq!(remaining(&t), Duration::minutes(25));
+    t.run_for(Duration::minutes(25));
+    assert_eq!(
+        t.app.runner.timer.phase,
+        crate::timer::SessionPhase::ShortBreak,
+        "the break after the next focus is not skipped"
+    );
+}
+
+#[test]
+fn reset_during_focus_keeps_the_minutes_focused() {
+    let mut t = test_app(test_config());
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(10));
+    t.key('r');
+    let work = t.work_sessions();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].focused_secs(), 10 * 60);
+    assert_eq!(t.app.today_focus(), Duration::minutes(10));
+}
+
+#[test]
+fn reset_during_deep_focus_ends_the_block() {
+    let mut t = test_app(test_config());
+    choose_deep_focus(&mut t, "120m");
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(5));
+    t.key('r');
+    assert_eq!(t.app.selected_mode, crate::session::Mode::Quick);
+    assert_eq!(t.app.current_block_id, None);
+    let last = t.app.db_store.as_ref().unwrap().get_last_block().unwrap().unwrap();
+    assert!(last.ended_at.is_some());
+    assert_eq!(t.work_sessions()[0].focused_secs(), 5 * 60);
+}
