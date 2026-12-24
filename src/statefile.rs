@@ -82,13 +82,21 @@ impl StateManager {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create runtime dir {}: {}", dir.display(), e))?;
 
-        Ok(Self {
-            state_path: dir.join("state.json"),
-        })
+        Ok(Self::in_dir(dir))
     }
 
+    /// A state file in `dir` (which must exist), for tests.
+    pub fn in_dir(dir: PathBuf) -> Self {
+        Self {
+            state_path: dir.join("state.json"),
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    /// Saves the session as of `now`.
     pub fn write(
         &self,
+        now: chrono::DateTime<Utc>,
         runner: &Runner,
         task: Option<&str>,
         project_id: Option<i64>,
@@ -96,7 +104,6 @@ impl StateManager {
         block_id: Option<i64>,
         companion: &Companion,
     ) -> Result<(), String> {
-        let now = Utc::now();
         let remaining = if runner.timer.is_running && !runner.timer.is_paused {
             if let Some(ends) = runner.timer.ends_at {
                 let r = ends - now;
@@ -123,14 +130,14 @@ impl StateManager {
         let state_val = State {
             version: 2,
             mode: runner.block.mode.as_str().to_string(),
-            state: match runner.timer.state {
+            state: match runner.state() {
                 SessionState::Idle => "idle",
                 SessionState::Work => "work",
                 SessionState::ShortBreak => "short_break",
                 SessionState::LongBreak => "long_break",
             }
             .to_string(),
-            session_type: match runner.timer.phase {
+            session_type: match runner.phase() {
                 SessionPhase::Work => "work",
                 SessionPhase::ShortBreak => "short_break",
                 SessionPhase::LongBreak => "long_break",
@@ -140,7 +147,7 @@ impl StateManager {
             paused: runner.timer.is_paused,
             remaining_secs: remaining.num_seconds(),
             pid: std::process::id(),
-            session_count: runner.timer.session_count,
+            session_count: runner.block.session_count,
             updated_at: now.timestamp(),
             started_at: runner.timer.started_at.map(|t| t.timestamp()).unwrap_or(0),
             total_secs: runner.block.current_segment.duration.num_seconds(),
@@ -292,7 +299,7 @@ mod tests {
         );
         let runner = Runner::new(block);
         manager
-            .write(&runner, Some("Test Task"), Some(42), Some("Project X"), None, &Companion::default())
+            .write(Utc::now(), &runner, Some("Test Task"), Some(42), Some("Project X"), None, &Companion::default())
             .unwrap();
 
         let loaded = manager.read().unwrap().expect("state loaded");

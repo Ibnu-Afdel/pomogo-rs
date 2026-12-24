@@ -213,6 +213,14 @@ impl Store {
         Ok(())
     }
 
+    /// Sets the note of a session that is already saved.
+    pub fn set_session_note(&self, id: i64, note: Option<&str>) -> Result<(), String> {
+        self.conn
+            .execute("UPDATE sessions SET note = ? WHERE id = ?", params![note, id])
+            .map_err(|e| format!("failed to save note: {}", e))?;
+        Ok(())
+    }
+
     pub fn get_sessions(
         &self,
         start: DateTime<Utc>,
@@ -343,16 +351,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn unarchive_project(&self, name: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE projects SET archived = 0 WHERE name = ?",
-                params![name],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     pub fn get_unique_tasks(&self, project_id: Option<i64>) -> Result<Vec<String>, String> {
         let (sql, params_vec): (&str, Vec<rusqlite::types::Value>) = match project_id {
             Some(pid) => (
@@ -377,24 +375,6 @@ impl Store {
             tasks.push(r.map_err(|e| e.to_string())?);
         }
         Ok(tasks)
-    }
-
-    pub fn delete_task_name(&self, task: &str, project_id: Option<i64>) -> Result<(), String> {
-        match project_id {
-            Some(pid) => {
-                self.conn.execute(
-                    "UPDATE sessions SET task = NULL WHERE task = ? AND project_id = ?",
-                    params![task, pid],
-                ).map_err(|e| e.to_string())?;
-            }
-            None => {
-                self.conn.execute(
-                    "UPDATE sessions SET task = NULL WHERE task = ? AND project_id IS NULL",
-                    params![task],
-                ).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
     }
 
     pub fn create_block(&mut self, b: &mut BlockStore) -> Result<(), String> {
@@ -436,13 +416,19 @@ impl Store {
     }
 
     pub fn get_last_block(&self) -> Result<Option<BlockStore>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, mode, planned_secs, started_at, ended_at, completed, pauses FROM blocks ORDER BY id DESC LIMIT 1")
-            .map_err(|e| e.to_string())?;
+        self.query_block("SELECT id, mode, planned_secs, started_at, ended_at, completed, pauses FROM blocks ORDER BY id DESC LIMIT 1", None)
+    }
+
+    pub fn get_block(&self, id: i64) -> Result<Option<BlockStore>, String> {
+        self.query_block("SELECT id, mode, planned_secs, started_at, ended_at, completed, pauses FROM blocks WHERE id = ?", Some(id))
+    }
+
+    fn query_block(&self, sql: &str, id: Option<i64>) -> Result<Option<BlockStore>, String> {
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        let args: Vec<i64> = id.into_iter().collect();
 
         let res = stmt
-            .query_row([], |row| {
+            .query_row(rusqlite::params_from_iter(args), |row| {
                 let started_str: String = row.get(3)?;
                 let started_at = parse_db_time(&started_str).unwrap_or(DateTime::UNIX_EPOCH);
 
@@ -651,11 +637,6 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert!(tasks.contains(&"Task Alpha".to_string()));
         assert!(tasks.contains(&"Task Beta".to_string()));
-
-        store.delete_task_name("Task Alpha", None).unwrap();
-        let tasks_after = store.get_unique_tasks(None).unwrap();
-        assert_eq!(tasks_after.len(), 1);
-        assert_eq!(tasks_after[0], "Task Beta");
     }
 
     #[test]

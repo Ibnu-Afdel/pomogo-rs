@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 
-use pomogo_rust::config::{db_file_path, Config};
+use pomogo_rust::config::{config_file_path, db_file_path, Config};
 use pomogo_rust::integrations::{focus_window_of, format_status, run_doctor};
 use pomogo_rust::omarchy::{
     install_desktop_entry, install_plugin, print_omarchy_status, uninstall_plugin, HYPRLAND_SNIPPET,
@@ -17,7 +17,7 @@ use pomogo_rust::render::{
     resolve_effects_name, resolve_layout, resolve_layout_name, DisplayState, Frame,
 };
 use pomogo_rust::statefile::{running_pid, signal_running, RemoteAction, StateManager};
-use pomogo_rust::stats::{calculate as calculate_stats, local_midnight_utc};
+use pomogo_rust::stats::{calculate as calculate_stats, local_day_end, local_day_start, local_midnight_utc};
 use pomogo_rust::store::models::Project;
 use pomogo_rust::store::Store;
 use pomogo_rust::theme::{get as get_theme, list as list_themes, resolve_theme_name};
@@ -341,7 +341,7 @@ fn handle_stats(week: bool, month: bool) {
         return;
     }
 
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load_or_warn();
     let water = store.count_wellness_since("water", local_midnight_utc()).unwrap_or(0);
 
     println!("PomoGo Focus Statistics:");
@@ -727,7 +727,22 @@ fn run_app(target: Option<&str>, launch: LaunchArgs) {
         }
     }
 
-    let mut cfg = Config::load().unwrap_or_default();
+    let (mut cfg, config_warnings) = match Config::load_with_warnings() {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            // Never fall back to defaults silently: the person would lose
+            // every setting without knowing why.
+            eprintln!(
+                "PomoGo didn't start because {} has a mistake:\n\n{}\n\nFix that line and run pomogo again. Nothing in the file was changed.",
+                config_file_path().display(),
+                e.trim_end()
+            );
+            process::exit(2);
+        }
+    };
+    for w in &config_warnings {
+        eprintln!("pomogo: {}", w);
+    }
     let mut project = String::new();
     let mut sound_event = String::new();
 
@@ -769,6 +784,9 @@ fn run_app(target: Option<&str>, launch: LaunchArgs) {
     }
 
     let mut app = App::new(cfg);
+    if let Some(first) = config_warnings.first() {
+        app.show_startup_warning(first);
+    }
     if !project.is_empty() {
         app.set_project_by_name(&project);
     }
@@ -820,8 +838,8 @@ fn handle_export(format: &str, start_str: Option<String>, end_str: Option<String
         }
     };
 
-    let start = parse_date_or(start_str.as_deref(), Utc::now() - Duration::days(365));
-    let end = parse_date_or(end_str.as_deref(), Utc::now() + Duration::days(1));
+    let start = parse_start_or(start_str.as_deref(), Utc::now() - Duration::days(365));
+    let end = parse_end_or(end_str.as_deref(), Utc::now() + Duration::days(1));
 
     match store.export_sessions(format, start, end) {
         Ok(output) => print!("{}", output),
@@ -841,8 +859,8 @@ fn handle_report(start_str: Option<String>, end_str: Option<String>) {
         }
     };
 
-    let start = parse_date_or(start_str.as_deref(), Utc::now() - Duration::days(7));
-    let end = parse_date_or(end_str.as_deref(), Utc::now());
+    let start = parse_start_or(start_str.as_deref(), Utc::now() - Duration::days(7));
+    let end = parse_end_or(end_str.as_deref(), Utc::now());
 
     match store.generate_markdown_report(start, end) {
         Ok(output) => print!("{}", output),
@@ -885,15 +903,20 @@ fn handle_omarchy(action: Option<OmarchyAction>) {
     }
 }
 
-fn parse_date_or(date_str: Option<&str>, default: DateTime<Utc>) -> DateTime<Utc> {
-    if let Some(s) = date_str {
-        if let Ok(d) = NaiveDate::parse_from_str(s, "%Y-%m-%d") {
-            if let Some(dt) = d.and_hms_opt(0, 0, 0) {
-                return DateTime::from_naive_utc_and_offset(dt, Utc);
-            }
-        }
-        eprintln!("Invalid date format {:?}. Use YYYY-MM-DD.", s);
+/// Reads a YYYY-MM-DD date given on the command line, as a local day.
+fn parse_date(date_str: &str) -> NaiveDate {
+    NaiveDate::parse_from_str(date_str, "%Y-%m-%d").unwrap_or_else(|_| {
+        eprintln!("Invalid date format {:?}. Use YYYY-MM-DD.", date_str);
         process::exit(1);
-    }
-    default
+    })
+}
+
+/// `--start DATE`: from local midnight at the start of that day.
+fn parse_start_or(date_str: Option<&str>, default: DateTime<Utc>) -> DateTime<Utc> {
+    date_str.map(|s| local_day_start(parse_date(s))).unwrap_or(default)
+}
+
+/// `--end DATE`: up to the end of that local day, so the day is included.
+fn parse_end_or(date_str: Option<&str>, default: DateTime<Utc>) -> DateTime<Utc> {
+    date_str.map(|s| local_day_end(parse_date(s))).unwrap_or(default)
 }

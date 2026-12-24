@@ -13,6 +13,7 @@ pub fn render_duration_picker(
     th: &Theme,
     selected_idx: usize,
     cfg: &Config,
+    in_deep_focus: bool,
 ) -> String {
     let default_duration = cfg.deep_focus_default_duration_as_duration();
     let color = th.accent();
@@ -27,13 +28,16 @@ pub fn render_duration_picker(
         cfg.deep_focus_sessions_before_long_break(),
     );
 
-    let options = [
+    let mut options = vec![
         "60 min  (1 hour)",
         "120 min (2 hours)",
         "180 min (3 hours)",
         "240 min (4 hours)",
         "Custom duration...",
     ];
+    if in_deep_focus {
+        options.push("Back to normal focus");
+    }
 
     let mut rows = Vec::new();
     rows.push(ansi_bold_fg(color, "Deep Focus Duration"));
@@ -58,7 +62,11 @@ pub fn render_duration_picker(
 
     rows.push(ansi_fg(
         muted,
-        "↓/↑ or tab navigate  ·  1-4 jump  ·  enter select",
+        if in_deep_focus {
+            "↓/↑ or tab navigate  ·  1-6 jump  ·  enter select"
+        } else {
+            "↓/↑ or tab navigate  ·  1-5 jump  ·  enter select"
+        },
     ));
 
     let content = rows.join("\n");

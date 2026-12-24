@@ -113,6 +113,10 @@ inside tmux.
 **Lock screen.** With `pause_on_lock = true`, the timer pauses while
 Omarchy's lock screen is up and resumes when you unlock.
 
+**Sleep.** With `pause_on_suspend = true` (the default), time the computer
+spends asleep never counts: the timer pauses as of the moment it went to
+sleep and says so when you're back. Press enter to carry on.
+
 ## Other desktops
 
 - **Waybar**: see [`contrib/waybar/config.jsonc`](contrib/waybar/config.jsonc).
@@ -131,20 +135,30 @@ GNOME, KDE and others. Run `pomogo doctor` to see what's available.
 | Key | Action |
 |---|---|
 | `enter` | Start, pause or resume (`s` and `space` also work) |
-| `n` | Skip segment |
+| `n` | Skip segment (minutes already focused still count) |
 | `w` | Log a glass of water |
 | `esc` | Dismiss a reminder |
-| `r` | Reset |
-| `t` / `p` | Set task / project (with autocomplete) |
-| `d` | Choose a Deep Focus duration |
+| `r` | Reset to a fresh focus; minutes already focused still count, and deep focus ends |
+| `t` / `p` | Set task / project (with autocomplete; a new project name is created) |
+| `d` | Choose a Deep Focus duration, or go back to normal focus |
 | `tab` | Stats |
 | `y` | Copy stats to the clipboard |
-| `T` / `L` / `e` | Cycle theme / layout / ambient effect |
+| `T` / `L` / `e` | Cycle theme / layout / ambient effect (saved to config.toml) |
 | `v` | Cycle the activity label |
-| `a` | Sound picker |
+| `a` | Sound picker (saved to config.toml) |
 | `S` | Zen mode (hide hints, for screenshots) |
 | `?` | Help |
 | `q`, `ctrl+c` | Quit (the session is saved and offered for restore next time) |
+
+**Quit and restore.** The timer stops while PomoGo is closed. The next
+launch (within 12 hours) asks whether to restore: `y` carries on with the
+same time left, mode, deep focus block, task and project; `n` starts fresh
+and still records the minutes you had focused.
+
+**What counts.** Focus time (today, the week, lifetime, the daily goal and
+reports) adds up every second you focused, skipped and reset focus
+included. Session counts, the streak and the completion rate count
+completed sessions only.
 
 ## Commands
 
@@ -156,7 +170,7 @@ pomogo toggle | skip             control the running TUI (bars, keybindings)
 pomogo focus                     bring the running TUI's terminal to the front
 pomogo status [--format default|waybar|tmux|json]
 pomogo stats [--week|--month] | history | recap
-pomogo report [--start DATE --end DATE]
+pomogo report [--start DATE --end DATE]          local dates; both days included
 pomogo export [--format json|csv] [--start DATE --end DATE]
 pomogo projects [list|add|archive]
 pomogo themes | screenshot-preview
@@ -180,18 +194,38 @@ sessions_before_long_break = 4
 autopilot = true            # focus and breaks start on their own
 daily_goal_minutes = 240    # 0 hides the goal
 
+# theme = "auto"            # Omarchy palette on Omarchy, tokyo-night elsewhere
+# layout = "focus"
+pause_on_lock = true
+pause_on_suspend = true     # sleep never counts as focus
+
+# Hooks run when a segment starts, and when it finishes or is skipped.
+# on_work_start = "makoctl mode -a do-not-disturb"
+# on_work_end = "notify-send 'Focus done'"
+# on_break_start = "makoctl mode -r do-not-disturb"
+# on_break_end = "notify-send 'Back to work'"
+
 [wellness]                  # minutes of focus between reminders, 0 = off
 eyes_minutes = 20
 water_minutes = 45
 stretch_minutes = 60
 
-# theme = "auto"            # Omarchy palette on Omarchy, tokyo-night elsewhere
-# layout = "focus"
-
 [profiles.writing]          # pomogo start writing
 work_duration = 50
 project = "Writing"
 ```
+
+Top-level settings have to come before the first `[table]` line, or TOML
+reads them as part of that table. Files written by `pomogo setup` before
+4.1 put some of them under `[wellness]`; PomoGo still reads them there and
+doesn't rewrite your file.
+
+If config.toml has a mistake, PomoGo doesn't start: it prints the problem
+and its line and leaves the file alone (`pomogo status` and `pomogo stats`
+keep working with defaults). A setting name it doesn't know, usually a
+typo, is ignored with a warning that suggests the right name. `pomogo
+doctor` checks the file. Theme, layout, effect and sound changes made in
+the TUI are written back into config.toml, keeping your comments.
 
 Custom themes go in `~/.config/pomogo/themes/*.toml`.
 
@@ -207,8 +241,16 @@ Custom themes go in `~/.config/pomogo/themes/*.toml`.
 
 ```sh
 cargo test
+cargo clippy --all-targets -- -D warnings
+contrib/omarchy/plugin/tests/run.sh      # bar widget tests (needs Qt 6 qmltestrunner)
 cargo run -- screenshot-preview --layout dashboard --theme auto
 ```
+
+The tests never touch your own config, database or state file: TUI tests in
+`src/ui/tests.rs` run on an in-memory database, a temporary folder and a
+clock they move by hand. To try the real app safely, point `HOME`,
+`XDG_CONFIG_HOME`, `XDG_DATA_HOME` and `XDG_RUNTIME_DIR` at a temporary
+folder first.
 
 The bar widget lives in [`contrib/omarchy/plugin`](contrib/omarchy/plugin) and
 is embedded into the binary at build time. Check it with

@@ -54,14 +54,18 @@ pub fn generate_markdown_report(
         if sess.session_type == "work" {
             if sess.completed {
                 completed_count += 1;
-                total_work_secs += sess.duration_secs;
+            } else {
+                skipped_count += 1;
+            }
+            // Minutes focused before a skip are focus time too.
+            let secs = sess.focused_secs();
+            if secs > 0 {
+                total_work_secs += secs;
                 let proj = sess
                     .project_name
                     .clone()
                     .unwrap_or_else(|| "(no project)".to_string());
-                *project_durations.entry(proj).or_default() += sess.duration_secs;
-            } else {
-                skipped_count += 1;
+                *project_durations.entry(proj).or_default() += secs;
             }
         }
     }
@@ -70,8 +74,8 @@ pub fn generate_markdown_report(
     out.push_str("# PomoGo Focus Report\n\n");
     out.push_str(&format!(
         "Report Period: {} to {}\n\n",
-        start.format("%Y-%m-%d"),
-        end.format("%Y-%m-%d")
+        start.with_timezone(&chrono::Local).format("%Y-%m-%d"),
+        end.with_timezone(&chrono::Local).format("%Y-%m-%d")
     ));
 
     out.push_str("## Summary\n");
@@ -82,7 +86,7 @@ pub fn generate_markdown_report(
 
     out.push_str("## Project Breakdown\n");
     if project_durations.is_empty() {
-        out.push_str("No completed sessions in this period.\n");
+        out.push_str("No focus time in this period.\n");
     } else {
         out.push_str("| Project | Hours Focused |\n");
         out.push_str("|---|---|\n");
@@ -96,3 +100,32 @@ pub fn generate_markdown_report(
     out
 }
 
+#[cfg(test)]
+mod focus_time_tests {
+    use super::*;
+    use chrono::{Duration, TimeZone};
+
+    #[test]
+    fn report_total_includes_minutes_focused_before_a_skip() {
+        let t = Utc.with_ymd_and_hms(2026, 7, 15, 9, 0, 0).unwrap();
+        let mk = |secs: i64, completed: bool| DbSession {
+            id: 0,
+            session_type: "work".to_string(),
+            task: None,
+            note: None,
+            started_at: t,
+            ended_at: Some(t + Duration::seconds(secs)),
+            completed,
+            duration_secs: secs,
+            project_id: None,
+            project_name: Some("Rust".to_string()),
+            mode: None,
+            block_id: None,
+        };
+        let out = generate_markdown_report(&[mk(1800, true), mk(1800, false)], t, t);
+        assert!(out.contains("**Total Focus Time**: 1.00 hours"), "{}", out);
+        assert!(out.contains("| Rust | 1.00 |"), "{}", out);
+        assert!(out.contains("**Completed Sessions**: 1"));
+        assert!(out.contains("**Skipped Sessions**: 1"));
+    }
+}

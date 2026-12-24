@@ -1,5 +1,8 @@
-// Core Pomodoro session state machine.
-// Pure Rust with no I/O dependencies. Time is injected via Clock trait.
+// The countdown for one segment (a focus or a break).
+// Pure Rust with no I/O dependencies. Time is injected via the Clock trait.
+//
+// Which segment is running, and how many focus segments are done, belong to
+// session::Block; this file only counts time down.
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -54,27 +57,8 @@ impl std::fmt::Display for SessionPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    Start,
-    Pause,
-    Resume,
-    Skip,
-    Complete,
-    Reset,
-}
-
 pub trait Clock {
     fn now(&self) -> DateTime<Utc>;
-}
-
-#[derive(Default, Clone, Copy)]
-pub struct RealClock;
-
-impl Clock for RealClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
 }
 
 #[derive(Clone)]
@@ -98,52 +82,28 @@ impl Clock for MockClock {
     }
 }
 
+/// Counts down one segment. It knows nothing about phases: the block
+/// decides what the segment is and how long it lasts.
 #[derive(Debug, Clone)]
 pub struct Session {
-    pub state: SessionState,
-    pub phase: SessionPhase,
-
-    // Durations configured at start
-    pub work_duration: Duration,
-    pub short_break_duration: Duration,
-    pub long_break_duration: Duration,
-    pub sessions_before_long_break: usize,
-
-    // Session tracking
-    pub session_count: usize,
-    pub sessions_until_long_break: usize,
-
-    // Timing
+    /// Length of the current segment.
+    pub duration: Duration,
     pub started_at: Option<DateTime<Utc>>,
     pub ends_at: Option<DateTime<Utc>>,
     pub paused_at: Option<DateTime<Utc>>,
     pub remaining_time: Duration,
-
-    // Flags
     pub is_running: bool,
     pub is_paused: bool,
 }
 
 impl Session {
-    pub fn new(
-        work_duration: Duration,
-        short_break_duration: Duration,
-        long_break_duration: Duration,
-        sessions_before_long_break: usize,
-    ) -> Self {
+    pub fn new(duration: Duration) -> Self {
         Self {
-            state: SessionState::Idle,
-            phase: SessionPhase::Work,
-            work_duration,
-            short_break_duration,
-            long_break_duration,
-            sessions_before_long_break,
-            session_count: 0,
-            sessions_until_long_break: sessions_before_long_break,
+            duration,
             started_at: None,
             ends_at: None,
             paused_at: None,
-            remaining_time: Duration::zero(),
+            remaining_time: duration,
             is_running: false,
             is_paused: false,
         }
@@ -153,26 +113,13 @@ impl Session {
         if self.is_running {
             return Err("session already running");
         }
-
-        if self.state == SessionState::Idle {
-            self.phase = SessionPhase::Work;
-            self.state = SessionState::Work;
-        } else {
-            self.state = match self.phase {
-                SessionPhase::Work => SessionState::Work,
-                SessionPhase::ShortBreak => SessionState::ShortBreak,
-                SessionPhase::LongBreak => SessionState::LongBreak,
-            };
-        }
-
+        let now = clock.now();
         self.is_running = true;
         self.is_paused = false;
-
-        let now = clock.now();
+        self.paused_at = None;
         self.started_at = Some(now);
-        self.remaining_time = self.duration_for_phase();
-        self.ends_at = Some(now + self.remaining_time);
-
+        self.remaining_time = self.duration;
+        self.ends_at = Some(now + self.duration);
         Ok(())
     }
 
@@ -180,15 +127,11 @@ impl Session {
         if !self.is_running || self.is_paused {
             return Err("cannot pause: session not running or already paused");
         }
-
-        self.is_paused = true;
         let now = clock.now();
+        self.is_paused = true;
         self.paused_at = Some(now);
         if let Some(ends) = self.ends_at {
-            self.remaining_time = ends - now;
-            if self.remaining_time < Duration::zero() {
-                self.remaining_time = Duration::zero();
-            }
+            self.remaining_time = (ends - now).max(Duration::zero());
         }
         Ok(())
     }
@@ -197,158 +140,36 @@ impl Session {
         if !self.is_running || !self.is_paused {
             return Err("cannot resume: session not paused");
         }
-
         self.is_paused = false;
-        if let Some(paused_at) = self.paused_at {
-            let paused_duration = clock.now() - paused_at;
-            if let Some(started) = self.started_at {
-                self.started_at = Some(started + paused_duration);
-            }
-            if let Some(ends) = self.ends_at {
-                self.ends_at = Some(ends + paused_duration);
-            }
+        if let Some(paused_at) = self.paused_at.take() {
+            let paused_for = clock.now() - paused_at;
+            self.started_at = self.started_at.map(|t| t + paused_for);
+            self.ends_at = self.ends_at.map(|t| t + paused_for);
         }
-        self.paused_at = None;
         Ok(())
     }
 
+    /// Moves the countdown on; true once the segment has run out, which
+    /// also stops it.
     pub fn tick(&mut self, clock: &dyn Clock) -> bool {
         if !self.is_running || self.is_paused {
             return false;
         }
-
+        let Some(ends) = self.ends_at else { return false };
         let now = clock.now();
-        if let Some(ends) = self.ends_at {
-            if now >= ends {
-                self.complete();
-                return true;
-            }
-            self.remaining_time = ends - now;
-            if self.remaining_time < Duration::zero() {
-                self.remaining_time = Duration::zero();
-            }
+        if now >= ends {
+            self.remaining_time = Duration::zero();
+            self.is_running = false;
+            return true;
         }
+        self.remaining_time = ends - now;
         false
     }
 
-    pub fn skip(&mut self) -> SessionState {
-        if self.phase == SessionPhase::Work {
-            self.session_count += 1;
-            if self.sessions_until_long_break > 0 {
-                self.sessions_until_long_break -= 1;
-            }
-        }
-        self.is_running = false;
-        self.is_paused = false;
-        self.remaining_time = Duration::zero();
-        self.started_at = None;
-        self.ends_at = None;
-        self.paused_at = None;
-
-        let next = self.advance_phase();
-        if next == SessionState::LongBreak {
-            self.sessions_until_long_break = self.sessions_before_long_break;
-        }
-        next
-    }
-
-    /// Stops the running segment without advancing the phase, so the caller
-    /// can set up the next one and `start` it with fresh times.
-    pub fn stop(&mut self) {
-        self.is_running = false;
-        self.is_paused = false;
-        self.started_at = None;
-        self.ends_at = None;
-        self.paused_at = None;
-    }
-
-    pub fn complete(&mut self) -> SessionState {
-        if self.phase == SessionPhase::Work {
-            self.session_count += 1;
-            if self.sessions_until_long_break > 0 {
-                self.sessions_until_long_break -= 1;
-            }
-        }
-
-        self.is_running = false;
-        self.is_paused = false;
-        let next = self.advance_phase();
-        if next == SessionState::LongBreak {
-            self.sessions_until_long_break = self.sessions_before_long_break;
-        }
-        next
-    }
-
-    fn advance_phase(&mut self) -> SessionState {
-        match self.phase {
-            SessionPhase::Work => {
-                if self.sessions_until_long_break == 0 {
-                    self.phase = SessionPhase::LongBreak;
-                    self.state = SessionState::LongBreak;
-                    SessionState::LongBreak
-                } else {
-                    self.phase = SessionPhase::ShortBreak;
-                    self.state = SessionState::ShortBreak;
-                    SessionState::ShortBreak
-                }
-            }
-            SessionPhase::ShortBreak | SessionPhase::LongBreak => {
-                self.phase = SessionPhase::Work;
-                self.state = SessionState::Work;
-                SessionState::Work
-            }
-        }
-    }
-
-    pub fn reset(&mut self) {
-        self.state = SessionState::Idle;
-        self.phase = SessionPhase::Work;
-        self.is_running = false;
-        self.is_paused = false;
-        self.started_at = None;
-        self.ends_at = None;
-        self.paused_at = None;
-        self.remaining_time = Duration::zero();
-    }
-
-    pub fn add_time(&mut self, d: Duration) {
-        if !self.is_running {
-            return;
-        }
-        self.remaining_time += d;
-        if !self.is_paused {
-            if let Some(ends) = self.ends_at {
-                self.ends_at = Some(ends + d);
-            }
-        }
-    }
-
-    pub fn duration_for_phase(&self) -> Duration {
-        match self.phase {
-            SessionPhase::Work => self.work_duration,
-            SessionPhase::ShortBreak => self.short_break_duration,
-            SessionPhase::LongBreak => self.long_break_duration,
-        }
-    }
-
-    pub fn handle(&mut self, event: Event, clock: &dyn Clock) -> Result<(), &'static str> {
-        match event {
-            Event::Start => self.start(clock),
-            Event::Pause => self.pause(clock),
-            Event::Resume => self.resume(clock),
-            Event::Skip => {
-                self.skip();
-                Ok(())
-            }
-            Event::Complete => {
-                self.complete();
-                Ok(())
-            }
-            Event::Reset => {
-                self.reset();
-                Ok(())
-            }
-        }
+    /// Stops the countdown and loads the next segment's length, ready to
+    /// `start` with fresh times.
+    pub fn load(&mut self, duration: Duration) {
+        *self = Self::new(duration);
     }
 }
 
@@ -357,107 +178,38 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_new_session() {
-        let s = Session::new(Duration::minutes(25), Duration::minutes(5), Duration::minutes(15), 4);
-        assert_eq!(s.state, SessionState::Idle);
-        assert!(!s.is_running);
-        assert!(!s.is_paused);
-        assert_eq!(s.session_count, 0);
-        assert_eq!(s.sessions_until_long_break, 4);
-    }
-
-    #[test]
-    fn test_start_and_pause_resume() {
+    fn counts_down_and_pauses() {
         let mut clock = MockClock::new(Utc::now());
-        let mut s = Session::new(Duration::minutes(25), Duration::minutes(5), Duration::minutes(15), 4);
-
-        assert!(s.start(&clock).is_ok());
-        assert_eq!(s.state, SessionState::Work);
-        assert!(s.is_running);
+        let mut s = Session::new(Duration::minutes(25));
+        assert!(!s.is_running);
         assert_eq!(s.remaining_time, Duration::minutes(25));
 
-        // Advance 5 minutes
+        s.start(&clock).unwrap();
+        assert!(s.start(&clock).is_err(), "already running");
         clock.advance(Duration::minutes(5));
         assert!(!s.tick(&clock));
         assert_eq!(s.remaining_time, Duration::minutes(20));
 
-        // Pause
-        assert!(s.pause(&clock).is_ok());
-        assert!(s.is_paused);
-
-        // Advance while paused
+        s.pause(&clock).unwrap();
         clock.advance(Duration::minutes(10));
-        assert!(s.resume(&clock).is_ok());
-        assert!(!s.is_paused);
+        assert!(!s.tick(&clock), "a paused countdown does not move");
+        s.resume(&clock).unwrap();
         assert_eq!(s.remaining_time, Duration::minutes(20));
-        // Advance 20 minutes -> complete
+
         clock.advance(Duration::minutes(20));
         assert!(s.tick(&clock));
-        assert_eq!(s.state, SessionState::ShortBreak);
-        assert_eq!(s.session_count, 1);
-        assert_eq!(s.sessions_until_long_break, 3);
-    }
-
-    #[test]
-    fn test_skip() {
-        let clock = MockClock::new(Utc::now());
-        let mut s = Session::new(Duration::minutes(25), Duration::minutes(5), Duration::minutes(15), 4);
-        s.start(&clock).unwrap();
-
-        assert_eq!(s.state, SessionState::Work);
-        assert_eq!(s.skip(), SessionState::ShortBreak);
-        assert_eq!(s.session_count, 1);
-
-        assert_eq!(s.skip(), SessionState::Work);
-        assert_eq!(s.session_count, 1);
-    }
-
-    #[test]
-    fn test_reset() {
-        let clock = MockClock::new(Utc::now());
-        let mut s = Session::new(Duration::minutes(25), Duration::minutes(5), Duration::minutes(15), 4);
-        s.start(&clock).unwrap();
-
-        s.reset();
-        assert_eq!(s.state, SessionState::Idle);
         assert!(!s.is_running);
-        assert!(!s.is_paused);
+        assert_eq!(s.remaining_time, Duration::zero());
     }
 
     #[test]
-    fn test_extend() {
+    fn load_sets_up_the_next_segment() {
         let clock = MockClock::new(Utc::now());
-        let mut s = Session::new(Duration::minutes(25), Duration::minutes(5), Duration::minutes(15), 4);
+        let mut s = Session::new(Duration::minutes(25));
         s.start(&clock).unwrap();
-
-        s.add_time(Duration::minutes(5));
-        assert_eq!(s.remaining_time, Duration::minutes(30));
-    }
-
-    #[test]
-    fn test_long_break_transition() {
-        let mut clock = MockClock::new(Utc::now());
-        let mut s = Session::new(Duration::minutes(25), Duration::minutes(5), Duration::minutes(15), 4);
-
-        for i in 1..=4 {
-            // Start Work
-            s.start(&clock).unwrap();
-            assert_eq!(s.state, SessionState::Work);
-            // Work phase finishes
-            clock.advance(Duration::minutes(25));
-            assert!(s.tick(&clock));
-
-            if i < 4 {
-                assert_eq!(s.state, SessionState::ShortBreak);
-                // Start and finish ShortBreak
-                s.start(&clock).unwrap();
-                clock.advance(Duration::minutes(5));
-                assert!(s.tick(&clock));
-                assert_eq!(s.state, SessionState::Work);
-            } else {
-                assert_eq!(s.state, SessionState::LongBreak);
-            }
-        }
+        s.load(Duration::minutes(5));
+        assert!(!s.is_running);
+        assert_eq!(s.started_at, None);
+        assert_eq!(s.remaining_time, Duration::minutes(5));
     }
 }
-

@@ -1,4 +1,4 @@
-// Key reference for the help overlay. The handlers live in ui/mod.rs; keep
+// Key reference for the help overlay. The handlers live in ui/keys.rs; keep
 // this table in step with them.
 
 pub struct KeyGroup {
