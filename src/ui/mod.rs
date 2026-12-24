@@ -1438,7 +1438,7 @@ impl App {
             return;
         }
         if let Some(mgr) = &self.state_manager {
-            let _ = mgr.write_at(
+            let _ = mgr.write(
                 self.clock.now(),
                 &self.runner,
                 Some(&self.current_task),

@@ -92,20 +92,9 @@ impl StateManager {
         }
     }
 
-    pub fn write(
-        &self,
-        runner: &Runner,
-        task: Option<&str>,
-        project_id: Option<i64>,
-        project_name: Option<&str>,
-        block_id: Option<i64>,
-        companion: &Companion,
-    ) -> Result<(), String> {
-        self.write_at(Utc::now(), runner, task, project_id, project_name, block_id, companion)
-    }
-
     #[allow(clippy::too_many_arguments)]
-    pub fn write_at(
+    /// Saves the session as of `now`.
+    pub fn write(
         &self,
         now: chrono::DateTime<Utc>,
         runner: &Runner,
@@ -310,7 +299,7 @@ mod tests {
         );
         let runner = Runner::new(block);
         manager
-            .write(&runner, Some("Test Task"), Some(42), Some("Project X"), None, &Companion::default())
+            .write(Utc::now(), &runner, Some("Test Task"), Some(42), Some("Project X"), None, &Companion::default())
             .unwrap();
 
         let loaded = manager.read().unwrap().expect("state loaded");

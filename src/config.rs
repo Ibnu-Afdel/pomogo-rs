@@ -528,18 +528,6 @@ impl Config {
         Ok(())
     }
 
-    pub fn work_duration_as_duration(&self) -> Duration {
-        Duration::minutes(self.work_duration as i64)
-    }
-
-    pub fn short_break_duration_as_duration(&self) -> Duration {
-        Duration::minutes(self.short_break_duration as i64)
-    }
-
-    pub fn long_break_duration_as_duration(&self) -> Duration {
-        Duration::minutes(self.long_break_duration as i64)
-    }
-
     // Quick focus helpers
     pub fn quick_focus_work_duration_as_duration(&self) -> Duration {
         Duration::minutes(self.quick_focus.work_duration.unwrap_or(self.work_duration) as i64)

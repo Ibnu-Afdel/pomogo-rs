@@ -351,16 +351,6 @@ impl Store {
         Ok(())
     }
 
-    pub fn unarchive_project(&self, name: &str) -> Result<(), String> {
-        self.conn
-            .execute(
-                "UPDATE projects SET archived = 0 WHERE name = ?",
-                params![name],
-            )
-            .map_err(|e| e.to_string())?;
-        Ok(())
-    }
-
     pub fn get_unique_tasks(&self, project_id: Option<i64>) -> Result<Vec<String>, String> {
         let (sql, params_vec): (&str, Vec<rusqlite::types::Value>) = match project_id {
             Some(pid) => (
@@ -385,24 +375,6 @@ impl Store {
             tasks.push(r.map_err(|e| e.to_string())?);
         }
         Ok(tasks)
-    }
-
-    pub fn delete_task_name(&self, task: &str, project_id: Option<i64>) -> Result<(), String> {
-        match project_id {
-            Some(pid) => {
-                self.conn.execute(
-                    "UPDATE sessions SET task = NULL WHERE task = ? AND project_id = ?",
-                    params![task, pid],
-                ).map_err(|e| e.to_string())?;
-            }
-            None => {
-                self.conn.execute(
-                    "UPDATE sessions SET task = NULL WHERE task = ? AND project_id IS NULL",
-                    params![task],
-                ).map_err(|e| e.to_string())?;
-            }
-        }
-        Ok(())
     }
 
     pub fn create_block(&mut self, b: &mut BlockStore) -> Result<(), String> {
@@ -665,11 +637,6 @@ mod tests {
         assert_eq!(tasks.len(), 2);
         assert!(tasks.contains(&"Task Alpha".to_string()));
         assert!(tasks.contains(&"Task Beta".to_string()));
-
-        store.delete_task_name("Task Alpha", None).unwrap();
-        let tasks_after = store.get_unique_tasks(None).unwrap();
-        assert_eq!(tasks_after.len(), 1);
-        assert_eq!(tasks_after[0], "Task Beta");
     }
 
     #[test]

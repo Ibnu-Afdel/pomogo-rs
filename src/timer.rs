@@ -54,27 +54,8 @@ impl std::fmt::Display for SessionPhase {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Event {
-    Start,
-    Pause,
-    Resume,
-    Skip,
-    Complete,
-    Reset,
-}
-
 pub trait Clock {
     fn now(&self) -> DateTime<Utc>;
-}
-
-#[derive(Default, Clone, Copy)]
-pub struct RealClock;
-
-impl Clock for RealClock {
-    fn now(&self) -> DateTime<Utc> {
-        Utc::now()
-    }
 }
 
 #[derive(Clone)]
@@ -311,43 +292,11 @@ impl Session {
         self.remaining_time = Duration::zero();
     }
 
-    pub fn add_time(&mut self, d: Duration) {
-        if !self.is_running {
-            return;
-        }
-        self.remaining_time += d;
-        if !self.is_paused {
-            if let Some(ends) = self.ends_at {
-                self.ends_at = Some(ends + d);
-            }
-        }
-    }
-
     pub fn duration_for_phase(&self) -> Duration {
         match self.phase {
             SessionPhase::Work => self.work_duration,
             SessionPhase::ShortBreak => self.short_break_duration,
             SessionPhase::LongBreak => self.long_break_duration,
-        }
-    }
-
-    pub fn handle(&mut self, event: Event, clock: &dyn Clock) -> Result<(), &'static str> {
-        match event {
-            Event::Start => self.start(clock),
-            Event::Pause => self.pause(clock),
-            Event::Resume => self.resume(clock),
-            Event::Skip => {
-                self.skip();
-                Ok(())
-            }
-            Event::Complete => {
-                self.complete();
-                Ok(())
-            }
-            Event::Reset => {
-                self.reset();
-                Ok(())
-            }
         }
     }
 }
@@ -422,16 +371,6 @@ mod tests {
         assert_eq!(s.state, SessionState::Idle);
         assert!(!s.is_running);
         assert!(!s.is_paused);
-    }
-
-    #[test]
-    fn test_extend() {
-        let clock = MockClock::new(Utc::now());
-        let mut s = Session::new(Duration::minutes(25), Duration::minutes(5), Duration::minutes(15), 4);
-        s.start(&clock).unwrap();
-
-        s.add_time(Duration::minutes(5));
-        assert_eq!(s.remaining_time, Duration::minutes(30));
     }
 
     #[test]
