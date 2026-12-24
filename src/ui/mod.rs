@@ -838,7 +838,7 @@ impl App {
         let now = Utc::now();
         let sessions = store.get_sessions(now - Duration::days(400), now + Duration::days(1)).unwrap_or_default();
         let stats = calculate_stats(&sessions, Local::now(), None);
-        self.today_focus_done = Duration::minutes(stats.today_minutes as i64);
+        self.today_focus_done = Duration::seconds(stats.today_focus_secs);
         self.streak_days = stats.current_streak;
         self.water_today = store.count_wellness_since("water", local_midnight_utc()).unwrap_or(0);
     }

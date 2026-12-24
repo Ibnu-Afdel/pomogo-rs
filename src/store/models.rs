@@ -18,6 +18,28 @@ pub struct DbSession {
     pub block_id: Option<i64>,
 }
 
+impl DbSession {
+    /// Seconds really spent focusing in this session; 0 for breaks.
+    ///
+    /// A skipped (not completed) session counts the time it ran, but never
+    /// more than its start-to-end time: versions before 4.0.1 and the Go
+    /// release could save a skip with the whole planned length. Without an
+    /// end time the real time is unknown, so it counts nothing.
+    pub fn focused_secs(&self) -> i64 {
+        if self.session_type != "work" {
+            return 0;
+        }
+        let saved = self.duration_secs.max(0);
+        if self.completed {
+            return saved;
+        }
+        match self.ended_at {
+            Some(end) => saved.min((end - self.started_at).num_seconds().max(0)),
+            None => 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Project {
     pub id: i64,
