@@ -165,6 +165,43 @@ impl Default for Config {
     }
 }
 
+/// Top-level settings that `pomogo setup` before 4.1 wrote below the
+/// `[wellness]` header, where TOML files them under that table.
+const MISPLACED_UNDER_WELLNESS: &[&str] = &[
+    "theme",
+    "layout",
+    "effects",
+    "notifications_enabled",
+    "sound_enabled",
+    "sound_start_event",
+    "sound_end_event",
+    "prompt_for_notes",
+    "pause_on_lock",
+    "pause_on_suspend",
+    "terminal_title_enabled",
+    "show_git",
+    "show_tmux",
+    "on_work_start",
+    "on_work_end",
+    "on_break_start",
+    "on_break_end",
+];
+
+/// Moves top-level settings found inside `[wellness]` up to the top level.
+/// A setting that is also given at the top level keeps the top-level value.
+fn lift_misplaced_wellness_keys(table: &mut toml::Table) {
+    let Some(toml::Value::Table(wellness)) = table.get_mut("wellness") else {
+        return;
+    };
+    let moved: Vec<(String, toml::Value)> = MISPLACED_UNDER_WELLNESS
+        .iter()
+        .filter_map(|key| wellness.remove(*key).map(|v| (key.to_string(), v)))
+        .collect();
+    for (key, value) in moved {
+        table.entry(key).or_insert(value);
+    }
+}
+
 pub fn xdg_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         if !dir.is_empty() {
@@ -203,9 +240,20 @@ impl Config {
         let content = fs::read_to_string(&path)
             .map_err(|e| format!("failed to read config file {}: {}", path.display(), e))?;
 
-        let cfg: Config = toml::from_str(&content)
-            .map_err(|e| format!("failed to parse config file: {}", e))?;
+        Self::from_toml(&content)
+    }
 
+    /// Parses config.toml text. Settings that older versions of `pomogo
+    /// setup` wrote under `[wellness]` by mistake are read as top-level
+    /// settings; the file itself is left as it is.
+    pub fn from_toml(content: &str) -> Result<Self, String> {
+        let mut table: toml::Table = content
+            .parse()
+            .map_err(|e| format!("failed to parse config file: {}", e))?;
+        lift_misplaced_wellness_keys(&mut table);
+        let cfg: Config = toml::Value::Table(table)
+            .try_into()
+            .map_err(|e| format!("failed to parse config file: {}", e))?;
         cfg.validate()?;
         Ok(cfg)
     }
@@ -383,13 +431,14 @@ autopilot = {autopilot}
 # Focus time to aim for each day, in minutes (0 hides the goal).
 daily_goal_minutes = {goal}
 
-# Body reminders while you focus, in minutes of focus (0 turns one off).
-[wellness]
-eyes_minutes = {eyes}
-water_minutes = {water}
-stretch_minutes = {stretch}
+notifications_enabled = {notify}
+sound_enabled = {notify}
+pause_on_lock = true
 
-# --- Everything below is optional ------------------------------------------
+# Ask for a note when a deep focus block ends.
+prompt_for_notes = true
+
+# --- Optional ----------------------------------------------------------------
 # Looks: theme "auto" follows your Omarchy theme (tokyo-night elsewhere).
 # Run `pomogo themes` for all themes. Layouts: focus, classic, minimal,
 # centered, compact, retro, dashboard, monolith, tinybar, terminal-rice,
@@ -398,16 +447,20 @@ stretch_minutes = {stretch}
 # layout = "focus"
 # effects = "none"      # stars, snow, rain, embers, scanline
 
-notifications_enabled = {notify}
-sound_enabled = {notify}
-pause_on_lock = true
-
-# Ask for a note when a deep focus block ends.
-prompt_for_notes = true
-
-# Commands to run when focus or a break starts.
+# Commands to run when focus or a break starts or ends.
 # on_work_start = "makoctl mode -a do-not-disturb"
+# on_work_end = "notify-send 'Focus done'"
 # on_break_start = "makoctl mode -r do-not-disturb"
+# on_break_end = "notify-send 'Back to work'"
+
+# Settings above this line must stay above the first [table] header below,
+# or TOML files them under that table.
+
+# Body reminders while you focus, in minutes of focus (0 turns one off).
+[wellness]
+eyes_minutes = {eyes}
+water_minutes = {water}
+stretch_minutes = {stretch}
 
 # Profiles: `pomogo start writing` applies these on top of the above.
 # [profiles.writing]
@@ -501,6 +554,50 @@ mod tests {
 
         let defaults: Config = toml::from_str(&config_toml(&SetupChoices::default())).unwrap();
         assert_eq!(defaults.wellness, WellnessConfig::default());
+    }
+
+    #[test]
+    fn generated_config_settings_are_not_swallowed_by_wellness() {
+        let choices = SetupChoices { notifications: false, ..SetupChoices::default() };
+        let cfg: Config = toml::from_str(&config_toml(&choices)).expect("valid toml");
+        assert!(!cfg.notifications_enabled, "notifications_enabled landed under [wellness]");
+        assert!(!cfg.sound_enabled, "sound_enabled landed under [wellness]");
+    }
+
+    #[test]
+    fn old_configs_with_settings_under_wellness_still_work() {
+        // What `pomogo setup` wrote before 4.1, with the optional lines filled in.
+        let old = r#"
+work_duration = 25
+[wellness]
+eyes_minutes = 20
+water_minutes = 45
+stretch_minutes = 60
+theme = "nord"
+layout = "classic"
+notifications_enabled = false
+sound_enabled = false
+pause_on_lock = false
+prompt_for_notes = false
+on_work_start = "echo start"
+on_break_start = "echo break"
+"#;
+        let cfg = Config::from_toml(old).expect("old config loads");
+        assert_eq!(cfg.theme, "nord");
+        assert_eq!(cfg.layout, "classic");
+        assert!(!cfg.notifications_enabled);
+        assert!(!cfg.sound_enabled);
+        assert!(!cfg.pause_on_lock);
+        assert!(!cfg.prompt_for_notes);
+        assert_eq!(cfg.on_work_start.as_deref(), Some("echo start"));
+        assert_eq!(cfg.on_break_start.as_deref(), Some("echo break"));
+        assert_eq!(cfg.wellness, WellnessConfig::default());
+    }
+
+    #[test]
+    fn top_level_setting_wins_over_one_under_wellness() {
+        let cfg = Config::from_toml("theme = \"nord\"\n[wellness]\ntheme = \"dracula\"\n").unwrap();
+        assert_eq!(cfg.theme, "nord");
     }
 
     #[test]
