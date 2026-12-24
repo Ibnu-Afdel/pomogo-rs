@@ -344,3 +344,41 @@ fn the_d_menu_can_leave_deep_focus() {
     assert_eq!(t.app.input_mode, super::InputMode::None);
     assert_ready_for_normal_focus(&mut t);
 }
+
+/// The computer sleeps: the wall clock jumps, but the monotonic clock the
+/// main loop also keeps (which stops during suspend) does not.
+fn sleep_for(t: &mut TestApp, d: Duration) {
+    t.app.clock.advance(d);
+    t.app.tick_second();
+}
+
+#[test]
+fn laptop_sleep_is_never_counted_as_focus() {
+    let mut t = test_app(test_config());
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(10));
+    sleep_for(&mut t, Duration::hours(2));
+
+    assert!(t.app.runner.timer.is_paused, "paused for the sleep");
+    // Within the few microseconds the test itself takes between ticks.
+    assert!((remaining(&t) - Duration::minutes(15)).num_milliseconds().abs() < 1000);
+    assert!(t.work_sessions().is_empty(), "the focus did not finish while asleep");
+    assert_eq!(t.app.today_focus().num_seconds(), 10 * 60);
+    assert_eq!(t.app.status_message, "Paused while your computer slept");
+
+    t.press(KeyCode::Enter); // resume
+    t.run_for(Duration::minutes(15));
+    let work = t.work_sessions();
+    assert_eq!(work.len(), 1);
+    assert_eq!(work[0].duration_secs, 25 * 60);
+}
+
+#[test]
+fn with_pause_on_suspend_off_sleep_still_runs_the_clock() {
+    let mut t = test_app(Config { pause_on_suspend: false, ..test_config() });
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(10));
+    sleep_for(&mut t, Duration::hours(2));
+    assert!(!t.app.runner.timer.is_paused);
+    assert_eq!(t.work_sessions().len(), 1);
+}

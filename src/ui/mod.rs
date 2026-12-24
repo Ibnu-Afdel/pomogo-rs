@@ -129,6 +129,10 @@ pub struct App {
 
     pub paused_by_lock: bool,
     pub last_lock_check: Instant,
+    /// Wall clock and monotonic clock at the last tick. The monotonic clock
+    /// stops while the computer sleeps, so a gap between the two is sleep.
+    pub last_tick_wall: Option<DateTime<Utc>>,
+    pub last_tick_mono: Instant,
     pub recap_info: Option<RecapInfo>,
     /// Last seen mtime of Omarchy's colors.toml, for following `omarchy theme set`.
     pub omarchy_palette_mtime: Option<SystemTime>,
@@ -251,6 +255,8 @@ impl App {
             tmux_session,
             paused_by_lock: false,
             last_lock_check: Instant::now(),
+            last_tick_wall: None,
+            last_tick_mono: Instant::now(),
             recap_info: None,
             omarchy_palette_mtime: omarchy_colors_mtime(),
             wellness: Wellness::new(wellness_cfg),
@@ -389,6 +395,13 @@ impl App {
     /// end, reminders come due.
     pub fn tick_second(&mut self) {
         let clock = self.clock.clone();
+        let now = clock.now();
+        let mono = Duration::from_std(self.last_tick_mono.elapsed()).unwrap_or(Duration::zero());
+        if let Some(prev) = self.last_tick_wall {
+            self.pause_for_sleep(prev, now, mono);
+        }
+        self.last_tick_wall = Some(now);
+        self.last_tick_mono = Instant::now();
             self.tick_count += 1;
             self.follow_omarchy_theme();
 
@@ -902,6 +915,26 @@ impl App {
             if let (Some(id), Some(store)) = (st.block_id, &self.db_store) {
                 let _ = store.finish_block(id, false, self.clock.now());
             }
+        }
+    }
+
+    /// Pauses the running segment as of the moment the computer went to
+    /// sleep, so sleep never counts as focus (`pause_on_suspend`).
+    fn pause_for_sleep(&mut self, prev_wall: DateTime<Utc>, now: DateTime<Utc>, mono: Duration) {
+        let slept = (now - prev_wall) - mono;
+        if !self.cfg.pause_on_suspend || slept < SLEEP_GAP {
+            return;
+        }
+        let timer = &mut self.runner.timer;
+        if !timer.is_running || timer.is_paused {
+            return;
+        }
+        let fell_asleep = AppClock::Fixed(prev_wall + mono);
+        if timer.pause(&fell_asleep).is_ok() {
+            self.paused_by_lock = false;
+            self.status_message = "Paused while your computer slept".to_string();
+            self.status_clear_at = Some(Instant::now() + StdDuration::from_secs(600));
+            self.write_state();
         }
     }
 
@@ -1550,6 +1583,10 @@ impl App {
         }
     }
 }
+
+/// A wall-clock jump this much bigger than the time the loop measured means
+/// the computer slept (small clock corrections stay well below it).
+const SLEEP_GAP: Duration = Duration::seconds(30);
 
 /// How long a body reminder stays on screen unless dismissed.
 const NUDGE_VISIBLE_FOR: StdDuration = StdDuration::from_secs(90);
