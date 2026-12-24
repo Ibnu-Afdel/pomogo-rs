@@ -1,5 +1,7 @@
 pub mod keymap;
 pub mod screens;
+#[cfg(test)]
+mod tests;
 
 use std::io::{stdout, Write};
 use std::process::Command;
@@ -39,7 +41,7 @@ use crate::store::models::{BlockStore, DbSession};
 use crate::store::Store;
 use crate::theme::omarchy::omarchy_colors_mtime;
 use crate::theme::{self, Theme};
-use crate::timer::{RealClock, SessionPhase, SessionState};
+use crate::timer::{Clock, SessionPhase, SessionState};
 use crate::wellness::{break_tip, Nudge, Wellness};
 use crate::ui::screens::{
     preset_duration, render_duration_picker, render_help, render_input, render_recap,
@@ -58,8 +60,33 @@ pub enum InputMode {
     RecapScreen,
 }
 
+/// The clock the TUI reads. Tests use a fixed clock they move by hand.
+#[derive(Debug, Clone)]
+pub enum AppClock {
+    Real,
+    Fixed(DateTime<Utc>),
+}
+
+impl AppClock {
+    pub fn advance(&mut self, d: Duration) {
+        if let AppClock::Fixed(t) = self {
+            *t += d;
+        }
+    }
+}
+
+impl Clock for AppClock {
+    fn now(&self) -> DateTime<Utc> {
+        match self {
+            AppClock::Real => Utc::now(),
+            AppClock::Fixed(t) => *t,
+        }
+    }
+}
+
 pub struct App {
     pub runner: Runner,
+    pub clock: AppClock,
     pub cfg: Config,
     pub theme: Theme,
     pub width: usize,
@@ -119,15 +146,24 @@ pub struct App {
 
 impl App {
     pub fn new(cfg: Config) -> Self {
+        let state_manager = StateManager::new().ok();
+        let db_store = Store::new(&db_file_path()).ok();
+        let restore_pending = can_restore();
+        Self::with_storage(cfg, state_manager, db_store, restore_pending, AppClock::Real)
+    }
+
+    /// Builds the app around the given state file, database and clock.
+    pub fn with_storage(
+        cfg: Config,
+        state_manager: Option<StateManager>,
+        db_store: Option<Store>,
+        restore_pending: bool,
+        clock: AppClock,
+    ) -> Self {
         let current_theme_name = theme::resolve_theme_name(&cfg.theme);
         let current_layout_name = resolve_layout_name(&cfg.layout);
         let current_effects_name = resolve_effects_name(&cfg.effects);
         let th = theme::get(&current_theme_name);
-
-        let state_manager = StateManager::new().ok();
-        let db_store = Store::new(&db_file_path()).ok();
-
-        let restore_pending = can_restore();
 
         let mut current_task = String::new();
         let mut current_project_id = None;
@@ -177,6 +213,7 @@ impl App {
 
         let mut app = Self {
             runner: Runner::new(block),
+            clock,
             cfg,
             theme: th,
             width: 80,
@@ -263,7 +300,6 @@ impl App {
         let mut last_tick = Instant::now();
         let tick_interval = StdDuration::from_millis(250);
 
-        let clock = RealClock;
         let loop_beat = spawn_watchdog(Arc::clone(&quit_flag));
         let loop_start = Instant::now();
 
@@ -290,6 +326,7 @@ impl App {
 
             // Check system lock every 3 seconds if enabled
             if self.cfg.pause_on_lock && self.last_lock_check.elapsed() >= StdDuration::from_secs(3) {
+                let clock = self.clock.clone();
                 self.last_lock_check = Instant::now();
                 let locked = is_session_locked();
                 if locked && self.runner.timer.is_running && !self.runner.timer.is_paused {
@@ -329,76 +366,7 @@ impl App {
             // Tick handling every ~1s (4 * 250ms)
             if last_tick.elapsed() >= StdDuration::from_secs(1) {
                 last_tick = Instant::now();
-                self.tick_count += 1;
-                self.follow_omarchy_theme();
-
-                if let Some((_, shown)) = self.nudge {
-                    if shown.elapsed() >= NUDGE_VISIBLE_FOR {
-                        self.nudge = None;
-                    }
-                }
-
-                if self.runner.timer.is_running && !self.runner.timer.is_paused {
-                    let prev_phase = self.runner.timer.phase;
-                    let started_at = self.runner.timer.started_at.unwrap_or_else(Utc::now);
-                    // Read before tick(): once the segment ends, the block has
-                    // already moved on to the next segment's duration.
-                    let dur = self.runner.block.current_segment.duration;
-
-                    if prev_phase == SessionPhase::Work {
-                        for due in self.wellness.focus_elapsed(Duration::seconds(1)) {
-                            self.show_nudge(due);
-                        }
-                        self.check_daily_goal();
-                    }
-
-                    if let Some(evt) = self.runner.tick(&clock) {
-                        self.record_session(prev_phase, started_at, Utc::now(), true, dur);
-                        self.refresh_today();
-                        if evt.phase != SessionPhase::Work && evt.state != SessionState::Idle {
-                            self.begin_break();
-                        }
-
-                        // Trigger notifications & sounds
-                        self.notifier.notify_transition(evt.state, evt.phase);
-
-                        // Run user hook
-                        self.run_hook_for_transition(evt.phase);
-
-                        if evt.event_type == RunnerEventType::BlockEnded {
-                            self.finish_block(true);
-                            if self.selected_mode == Mode::Deep && self.cfg.prompt_for_notes {
-                                self.pending_session = Some(DbSession {
-                                    id: 0,
-                                    session_type: "work".to_string(),
-                                    task: Some(self.current_task.clone()),
-                                    note: None,
-                                    started_at,
-                                    ended_at: Some(Utc::now()),
-                                    completed: true,
-                                    duration_secs: dur.num_seconds(),
-                                    project_id: self.current_project_id,
-                                    project_name: Some(self.current_project_name.clone()),
-                                    mode: Some("deep".to_string()),
-                                    block_id: self.current_block_id,
-                                });
-                                self.input_mode = InputMode::NoteInput;
-                                self.input_text.clear();
-                            } else {
-                                self.show_recap_screen();
-                            }
-                        } else if self.selected_mode == Mode::Quick && prev_phase == SessionPhase::LongBreak {
-                            if self.runner.block.auto_advance {
-                                // Autopilot keeps going; don't cover the clock.
-                                self.set_status("Cycle complete. Nice work.");
-                            } else {
-                                self.show_recap_screen();
-                            }
-                        }
-                    }
-
-                    self.update_terminal_title();
-                }
+                self.tick_second();
 
                 // Heartbeat: bar widgets treat a state file that stops
                 // updating as "PomoGo is no longer running".
@@ -411,6 +379,82 @@ impl App {
         disable_raw_mode()?;
         execute!(stdout, cursor::Show, LeaveAlternateScreen)?;
         Ok(())
+    }
+
+    /// Everything that happens once a second: the clock moves on, segments
+    /// end, reminders come due.
+    pub fn tick_second(&mut self) {
+        let clock = self.clock.clone();
+            self.tick_count += 1;
+            self.follow_omarchy_theme();
+
+            if let Some((_, shown)) = self.nudge {
+                if shown.elapsed() >= NUDGE_VISIBLE_FOR {
+                    self.nudge = None;
+                }
+            }
+
+            if self.runner.timer.is_running && !self.runner.timer.is_paused {
+                let prev_phase = self.runner.timer.phase;
+                let started_at = self.runner.timer.started_at.unwrap_or(clock.now());
+                // Read before tick(): once the segment ends, the block has
+                // already moved on to the next segment's duration.
+                let dur = self.runner.block.current_segment.duration;
+
+                if prev_phase == SessionPhase::Work {
+                    for due in self.wellness.focus_elapsed(Duration::seconds(1)) {
+                        self.show_nudge(due);
+                    }
+                    self.check_daily_goal();
+                }
+
+                if let Some(evt) = self.runner.tick(&clock) {
+                    self.record_session(prev_phase, started_at, self.clock.now(), true, dur);
+                    self.refresh_today();
+                    if evt.phase != SessionPhase::Work && evt.state != SessionState::Idle {
+                        self.begin_break();
+                    }
+
+                    // Trigger notifications & sounds
+                    self.notifier.notify_transition(evt.state, evt.phase);
+
+                    // Run user hook
+                    self.run_hook_for_transition(evt.phase);
+
+                    if evt.event_type == RunnerEventType::BlockEnded {
+                        self.finish_block(true);
+                        if self.selected_mode == Mode::Deep && self.cfg.prompt_for_notes {
+                            self.pending_session = Some(DbSession {
+                                id: 0,
+                                session_type: "work".to_string(),
+                                task: Some(self.current_task.clone()),
+                                note: None,
+                                started_at,
+                                ended_at: Some(self.clock.now()),
+                                completed: true,
+                                duration_secs: dur.num_seconds(),
+                                project_id: self.current_project_id,
+                                project_name: Some(self.current_project_name.clone()),
+                                mode: Some("deep".to_string()),
+                                block_id: self.current_block_id,
+                            });
+                            self.input_mode = InputMode::NoteInput;
+                            self.input_text.clear();
+                        } else {
+                            self.show_recap_screen();
+                        }
+                    } else if self.selected_mode == Mode::Quick && prev_phase == SessionPhase::LongBreak {
+                        if self.runner.block.auto_advance {
+                            // Autopilot keeps going; don't cover the clock.
+                            self.set_status("Cycle complete. Nice work.");
+                        } else {
+                            self.show_recap_screen();
+                        }
+                    }
+                }
+
+                self.update_terminal_title();
+            }
     }
 
     fn handle_key(&mut self, key: KeyEvent) -> Result<bool, Box<dyn std::error::Error>> {
@@ -468,7 +512,7 @@ impl App {
     }
 
     fn handle_main_key(&mut self, key: KeyEvent) -> Result<bool, Box<dyn std::error::Error>> {
-        let clock = RealClock;
+        let clock = self.clock.clone();
         match key.code {
             KeyCode::Char('q') => return Ok(true),
             KeyCode::Char('?') => self.show_help = true,
@@ -488,7 +532,7 @@ impl App {
                             id: 0,
                             mode: "deep".to_string(),
                             planned_secs: self.deep_duration.num_seconds(),
-                            started_at: Utc::now(),
+                            started_at: self.clock.now(),
                             ended_at: None,
                             completed: false,
                             pauses: 0,
@@ -526,18 +570,18 @@ impl App {
             KeyCode::Char('n') => {
                 if self.runner.timer.is_running || self.runner.timer.is_paused {
                     let prev_phase = self.runner.timer.phase;
-                    let started_at = self.runner.timer.started_at.unwrap_or_else(Utc::now);
+                    let started_at = self.runner.timer.started_at.unwrap_or(clock.now());
                     // A skipped segment counts only the time actually spent.
                     let timer = &self.runner.timer;
                     let left = match timer.ends_at {
-                        Some(ends) if !timer.is_paused => ends - Utc::now(),
+                        Some(ends) if !timer.is_paused => ends - self.clock.now(),
                         _ => timer.remaining_time,
                     };
                     let spent = (self.runner.block.current_segment.duration - left)
                         .max(Duration::zero());
 
                     let (evt, _ok) = self.runner.skip(&clock);
-                    self.record_session(prev_phase, started_at, Utc::now(), false, spent);
+                    self.record_session(prev_phase, started_at, self.clock.now(), false, spent);
                     self.refresh_today();
                     if evt.event_type != RunnerEventType::BlockEnded && self.runner.timer.phase != SessionPhase::Work {
                         self.begin_break();
@@ -835,7 +879,7 @@ impl App {
     /// Reloads today's totals from the database.
     fn refresh_today(&mut self) {
         let Some(store) = &self.db_store else { return };
-        let now = Utc::now();
+        let now = self.clock.now();
         let sessions = store.get_sessions(now - Duration::days(400), now + Duration::days(1)).unwrap_or_default();
         let stats = calculate_stats(&sessions, Local::now(), None);
         self.today_focus_done = Duration::seconds(stats.today_focus_secs);
@@ -869,7 +913,7 @@ impl App {
 
     fn log_water(&mut self) {
         if let Some(store) = &self.db_store {
-            let _ = store.log_wellness(Nudge::Water.as_str(), Utc::now());
+            let _ = store.log_wellness(Nudge::Water.as_str(), self.clock.now());
         }
         self.water_today += 1;
         self.wellness.done(Nudge::Water);
@@ -1006,7 +1050,7 @@ impl App {
 
     fn copy_stats_to_clipboard(&mut self) {
         let sessions = self.db_store.as_ref().and_then(|s| {
-            s.get_sessions(Utc::now() - Duration::days(365), Utc::now() + Duration::days(1)).ok()
+            s.get_sessions(self.clock.now() - Duration::days(365), self.clock.now() + Duration::days(1)).ok()
         }).unwrap_or_default();
 
         let s = calculate_stats(&sessions, Local::now(), None);
@@ -1102,14 +1146,14 @@ impl App {
     fn finish_block(&mut self, completed: bool) {
         if self.runner.block.mode == Mode::Deep {
             if let (Some(id), Some(store)) = (self.current_block_id, &self.db_store) {
-                let _ = store.finish_block(id, completed, Utc::now());
+                let _ = store.finish_block(id, completed, self.clock.now());
             }
         }
     }
 
     fn show_recap_screen(&mut self) {
         let sessions = self.db_store.as_ref().and_then(|s| {
-            s.get_sessions(Utc::now() - Duration::days(365), Utc::now() + Duration::days(1)).ok()
+            s.get_sessions(self.clock.now() - Duration::days(365), self.clock.now() + Duration::days(1)).ok()
         }).unwrap_or_default();
         let s = calculate_stats(&sessions, Local::now(), None);
 
@@ -1128,7 +1172,8 @@ impl App {
 
     fn write_state(&self) {
         if let Some(mgr) = &self.state_manager {
-            let _ = mgr.write(
+            let _ = mgr.write_at(
+                self.clock.now(),
                 &self.runner,
                 Some(&self.current_task),
                 self.current_project_id,
@@ -1191,7 +1236,7 @@ impl App {
             render_help(self.width, self.height, &self.theme)
         } else if self.show_stats {
             let sessions = self.db_store.as_ref().and_then(|s| {
-                s.get_sessions(Utc::now() - Duration::days(365), Utc::now() + Duration::days(1)).ok()
+                s.get_sessions(self.clock.now() - Duration::days(365), self.clock.now() + Duration::days(1)).ok()
             }).unwrap_or_default();
             let s = calculate_stats(&sessions, Local::now(), None);
             render_stats(self.width, self.height, &self.theme, &s, &self.status_message, &sessions)

@@ -82,9 +82,14 @@ impl StateManager {
         fs::create_dir_all(&dir)
             .map_err(|e| format!("failed to create runtime dir {}: {}", dir.display(), e))?;
 
-        Ok(Self {
+        Ok(Self::in_dir(dir))
+    }
+
+    /// A state file in `dir` (which must exist), for tests.
+    pub fn in_dir(dir: PathBuf) -> Self {
+        Self {
             state_path: dir.join("state.json"),
-        })
+        }
     }
 
     pub fn write(
@@ -96,7 +101,20 @@ impl StateManager {
         block_id: Option<i64>,
         companion: &Companion,
     ) -> Result<(), String> {
-        let now = Utc::now();
+        self.write_at(Utc::now(), runner, task, project_id, project_name, block_id, companion)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn write_at(
+        &self,
+        now: chrono::DateTime<Utc>,
+        runner: &Runner,
+        task: Option<&str>,
+        project_id: Option<i64>,
+        project_name: Option<&str>,
+        block_id: Option<i64>,
+        companion: &Companion,
+    ) -> Result<(), String> {
         let remaining = if runner.timer.is_running && !runner.timer.is_paused {
             if let Some(ends) = runner.timer.ends_at {
                 let r = ends - now;
