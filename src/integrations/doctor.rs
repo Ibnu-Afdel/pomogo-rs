@@ -32,8 +32,13 @@ pub fn run_doctor() -> Vec<Diagnostic> {
             cfg_path.display()
         );
     } else {
-        match Config::load() {
-            Ok(_) => {}
+        match Config::load_with_warnings() {
+            Ok((_, warnings)) => {
+                if !warnings.is_empty() {
+                    cfg_diag.passed = false;
+                    cfg_diag.message = warnings.join("; ");
+                }
+            }
             Err(e) => {
                 cfg_diag.passed = false;
                 cfg_diag.message = format!("Error loading config: {}", e);

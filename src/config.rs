@@ -202,6 +202,160 @@ fn lift_misplaced_wellness_keys(table: &mut toml::Table) {
     }
 }
 
+const TOP_LEVEL_KEYS: &[&str] = &[
+    "work_duration",
+    "short_break_duration",
+    "long_break_duration",
+    "sessions_before_long_break",
+    "theme",
+    "layout",
+    "effects",
+    "notifications_enabled",
+    "sound_enabled",
+    "sound_start_event",
+    "sound_end_event",
+    "autopilot",
+    "daily_goal_minutes",
+    "wellness",
+    "prompt_for_notes",
+    "pause_on_lock",
+    "pause_on_suspend",
+    "terminal_title_enabled",
+    "show_git",
+    "show_tmux",
+    "profiles",
+    "quick_focus",
+    "deep_focus",
+    "on_work_start",
+    "on_work_end",
+    "on_break_start",
+    "on_break_end",
+];
+const WELLNESS_KEYS: &[&str] = &["eyes_minutes", "water_minutes", "stretch_minutes"];
+const QUICK_FOCUS_KEYS: &[&str] = &[
+    "work_duration",
+    "short_break_duration",
+    "long_break_duration",
+    "sessions_before_long_break",
+    "auto_advance",
+];
+const DEEP_FOCUS_KEYS: &[&str] = &[
+    "work_duration",
+    "short_break_duration",
+    "long_break_duration",
+    "sessions_before_long_break",
+    "default_duration",
+];
+const PROFILE_KEYS: &[&str] = &[
+    "work_duration",
+    "short_break_duration",
+    "long_break_duration",
+    "sessions_before_long_break",
+    "theme",
+    "layout",
+    "project",
+    "sound_event",
+];
+
+/// One warning per setting name PomoGo doesn't know, in file order.
+fn unknown_settings(table: &toml::Table, content: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    collect_unknown(table, TOP_LEVEL_KEYS, "", &mut found);
+    for (name, known) in [
+        ("wellness", WELLNESS_KEYS),
+        ("quick_focus", QUICK_FOCUS_KEYS),
+        ("deep_focus", DEEP_FOCUS_KEYS),
+    ] {
+        if let Some(toml::Value::Table(t)) = table.get(name) {
+            collect_unknown(t, known, name, &mut found);
+        }
+    }
+    if let Some(toml::Value::Table(profiles)) = table.get("profiles") {
+        for (name, p) in profiles {
+            if let toml::Value::Table(t) = p {
+                collect_unknown(t, PROFILE_KEYS, &format!("profiles.{}", name), &mut found);
+            }
+        }
+    }
+
+    let mut warnings: Vec<(usize, String)> = found
+        .into_iter()
+        .map(|(table_name, key, known)| {
+            let line = line_of_key(content, &table_name, &key);
+            let full = if table_name.is_empty() { key.clone() } else { format!("{}.{}", table_name, key) };
+            let mut msg = format!("unknown setting `{}`", full);
+            if let Some(l) = line {
+                msg.push_str(&format!(" on line {}", l));
+            }
+            msg.push_str(" is ignored");
+            if let Some(near) = closest(&key, known) {
+                msg.push_str(&format!(" (did you mean `{}`?)", near));
+            }
+            (line.unwrap_or(usize::MAX), msg)
+        })
+        .collect();
+    warnings.sort();
+    warnings.into_iter().map(|(_, m)| m).collect()
+}
+
+fn collect_unknown(
+    table: &toml::Table,
+    known: &'static [&'static str],
+    table_name: &str,
+    out: &mut Vec<(String, String, &'static [&'static str])>,
+) {
+    for key in table.keys() {
+        if !known.contains(&key.as_str()) {
+            out.push((table_name.to_string(), key.clone(), known));
+        }
+    }
+}
+
+/// 1-based line where `key` is set inside `[table_name]` ("" = top level).
+fn line_of_key(content: &str, table_name: &str, key: &str) -> Option<usize> {
+    let mut current = String::new();
+    for (i, raw) in content.lines().enumerate() {
+        let line = raw.trim();
+        if let Some(header) = line.strip_prefix('[') {
+            current = header.trim_start_matches('[').split(']').next().unwrap_or("").trim().to_string();
+            continue;
+        }
+        if current != table_name {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix(key) {
+            if rest.trim_start().starts_with('=') {
+                return Some(i + 1);
+            }
+        }
+    }
+    None
+}
+
+/// The known name closest to a typo, if it is only a letter or two away.
+fn closest(key: &str, known: &[&'static str]) -> Option<&'static str> {
+    known
+        .iter()
+        .map(|k| (edit_distance(key, k), *k))
+        .filter(|(d, _)| *d <= 2)
+        .min()
+        .map(|(_, k)| k)
+}
+
+fn edit_distance(a: &str, b: &str) -> usize {
+    let b: Vec<char> = b.chars().collect();
+    let mut prev: Vec<usize> = (0..=b.len()).collect();
+    for (i, ca) in a.chars().enumerate() {
+        let mut cur = vec![i + 1; b.len() + 1];
+        for (j, cb) in b.iter().enumerate() {
+            let cost = if ca == *cb { 0 } else { 1 };
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        prev = cur;
+    }
+    prev[b.len()]
+}
+
 pub fn xdg_config_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("XDG_CONFIG_HOME") {
         if !dir.is_empty() {
@@ -232,30 +386,65 @@ pub fn db_file_path() -> PathBuf {
 
 impl Config {
     pub fn load() -> Result<Self, String> {
-        let path = config_file_path();
-        if !path.exists() {
-            return Ok(Self::default());
-        }
-
-        let content = fs::read_to_string(&path)
-            .map_err(|e| format!("failed to read config file {}: {}", path.display(), e))?;
-
-        Self::from_toml(&content)
+        Self::load_with_warnings().map(|(cfg, _)| cfg)
     }
 
     /// Parses config.toml text. Settings that older versions of `pomogo
     /// setup` wrote under `[wellness]` by mistake are read as top-level
     /// settings; the file itself is left as it is.
     pub fn from_toml(content: &str) -> Result<Self, String> {
-        let mut table: toml::Table = content
-            .parse()
-            .map_err(|e| format!("failed to parse config file: {}", e))?;
+        Self::from_toml_with_warnings(content).map(|(cfg, _)| cfg)
+    }
+
+    /// Like [`Config::from_toml`], and also returns one warning for each
+    /// setting PomoGo doesn't know (usually a typo), which is ignored.
+    pub fn from_toml_with_warnings(content: &str) -> Result<(Self, Vec<String>), String> {
+        let mut table: toml::Table = toml::from_str(content).map_err(|e| e.to_string())?;
         lift_misplaced_wellness_keys(&mut table);
-        let cfg: Config = toml::Value::Table(table)
-            .try_into()
-            .map_err(|e| format!("failed to parse config file: {}", e))?;
+        let warnings = unknown_settings(&table, content);
+        let cfg: Config = match toml::Value::Table(table).try_into() {
+            Ok(cfg) => cfg,
+            // Parse the text again for an error that points at the line.
+            Err(e) => match toml::from_str::<Config>(content) {
+                Err(with_line) => return Err(with_line.to_string()),
+                Ok(_) => return Err(e.to_string()),
+            },
+        };
         cfg.validate()?;
-        Ok(cfg)
+        Ok((cfg, warnings))
+    }
+
+    /// Reads config.toml if it exists. A missing file gives the defaults; a
+    /// file with a mistake is an error, never a silent reset to defaults.
+    pub fn load_with_warnings() -> Result<(Self, Vec<String>), String> {
+        let path = config_file_path();
+        if !path.exists() {
+            return Ok((Self::default(), Vec::new()));
+        }
+        let content = fs::read_to_string(&path)
+            .map_err(|e| format!("failed to read config file {}: {}", path.display(), e))?;
+        Self::from_toml_with_warnings(&content)
+    }
+
+    /// For commands that must keep working (stats, bars): the config, or the
+    /// defaults with a warning on stderr that says why.
+    pub fn load_or_warn() -> Self {
+        match Self::load_with_warnings() {
+            Ok((cfg, warnings)) => {
+                for w in warnings {
+                    eprintln!("pomogo: {}", w);
+                }
+                cfg
+            }
+            Err(e) => {
+                eprintln!(
+                    "pomogo: {} has a mistake, so defaults are used for now:\n{}",
+                    config_file_path().display(),
+                    e.trim_end()
+                );
+                Self::default()
+            }
+        }
     }
 
     pub fn validate(&self) -> Result<(), String> {
@@ -598,6 +787,28 @@ on_break_start = "echo break"
     fn top_level_setting_wins_over_one_under_wellness() {
         let cfg = Config::from_toml("theme = \"nord\"\n[wellness]\ntheme = \"dracula\"\n").unwrap();
         assert_eq!(cfg.theme, "nord");
+    }
+
+    #[test]
+    fn a_typo_in_a_setting_name_is_reported_with_its_line() {
+        let text = "work_duration = 50\nshort_break_duraton = 10\n[wellness]\neye_minutes = 5\n";
+        let loaded = Config::from_toml_with_warnings(text).expect("still loads");
+        assert_eq!(loaded.0.work_duration, 50);
+        let warnings = loaded.1;
+        assert_eq!(warnings.len(), 2, "{:?}", warnings);
+        assert!(warnings[0].contains("short_break_duraton") && warnings[0].contains("line 2"));
+        assert!(warnings[0].contains("short_break_duration"), "suggests the right name");
+        assert!(warnings[1].contains("wellness.eye_minutes") && warnings[1].contains("line 4"));
+    }
+
+    #[test]
+    fn a_broken_config_is_an_error_that_names_the_problem() {
+        let err = Config::from_toml("work_duration = \"fifty\"\n").unwrap_err();
+        assert!(err.contains("work_duration"), "{}", err);
+        let err = Config::from_toml("layout = \"clasic\"\n").unwrap_err();
+        assert!(err.contains("clasic"), "{}", err);
+        let err = Config::from_toml("work_duration = 25\nwork_duration = 30\n").unwrap_err();
+        assert!(err.contains("line 2"), "{}", err);
     }
 
     #[test]

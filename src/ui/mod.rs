@@ -976,6 +976,12 @@ impl App {
         self.set_status(&format!("Activity: {}", self.current_verb_label));
     }
 
+    /// Shows a config warning long enough to read at startup.
+    pub fn show_startup_warning(&mut self, msg: &str) {
+        self.status_message = format!("config: {}", msg);
+        self.status_clear_at = Some(Instant::now() + StdDuration::from_secs(10));
+    }
+
     fn set_status(&mut self, msg: &str) {
         self.status_message = msg.to_string();
         self.status_clear_at = Some(Instant::now() + StdDuration::from_secs(2));

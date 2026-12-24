@@ -5,7 +5,7 @@ use chrono::{DateTime, Duration, Local, NaiveDate, Utc};
 use clap::{Args, Parser, Subcommand};
 use clap_complete::{generate, Shell};
 
-use pomogo_rust::config::{db_file_path, Config};
+use pomogo_rust::config::{config_file_path, db_file_path, Config};
 use pomogo_rust::integrations::{focus_window_of, format_status, run_doctor};
 use pomogo_rust::omarchy::{
     install_desktop_entry, install_plugin, print_omarchy_status, uninstall_plugin, HYPRLAND_SNIPPET,
@@ -341,7 +341,7 @@ fn handle_stats(week: bool, month: bool) {
         return;
     }
 
-    let cfg = Config::load().unwrap_or_default();
+    let cfg = Config::load_or_warn();
     let water = store.count_wellness_since("water", local_midnight_utc()).unwrap_or(0);
 
     println!("PomoGo Focus Statistics:");
@@ -727,7 +727,22 @@ fn run_app(target: Option<&str>, launch: LaunchArgs) {
         }
     }
 
-    let mut cfg = Config::load().unwrap_or_default();
+    let (mut cfg, config_warnings) = match Config::load_with_warnings() {
+        Ok(loaded) => loaded,
+        Err(e) => {
+            // Never fall back to defaults silently: the person would lose
+            // every setting without knowing why.
+            eprintln!(
+                "PomoGo didn't start because {} has a mistake:\n\n{}\n\nFix that line and run pomogo again. Nothing in the file was changed.",
+                config_file_path().display(),
+                e.trim_end()
+            );
+            process::exit(2);
+        }
+    };
+    for w in &config_warnings {
+        eprintln!("pomogo: {}", w);
+    }
     let mut project = String::new();
     let mut sound_event = String::new();
 
@@ -769,6 +784,9 @@ fn run_app(target: Option<&str>, launch: LaunchArgs) {
     }
 
     let mut app = App::new(cfg);
+    if let Some(first) = config_warnings.first() {
+        app.show_startup_warning(first);
+    }
     if !project.is_empty() {
         app.set_project_by_name(&project);
     }
