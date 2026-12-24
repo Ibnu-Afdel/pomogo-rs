@@ -444,13 +444,19 @@ impl Store {
     }
 
     pub fn get_last_block(&self) -> Result<Option<BlockStore>, String> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, mode, planned_secs, started_at, ended_at, completed, pauses FROM blocks ORDER BY id DESC LIMIT 1")
-            .map_err(|e| e.to_string())?;
+        self.query_block("SELECT id, mode, planned_secs, started_at, ended_at, completed, pauses FROM blocks ORDER BY id DESC LIMIT 1", None)
+    }
+
+    pub fn get_block(&self, id: i64) -> Result<Option<BlockStore>, String> {
+        self.query_block("SELECT id, mode, planned_secs, started_at, ended_at, completed, pauses FROM blocks WHERE id = ?", Some(id))
+    }
+
+    fn query_block(&self, sql: &str, id: Option<i64>) -> Result<Option<BlockStore>, String> {
+        let mut stmt = self.conn.prepare(sql).map_err(|e| e.to_string())?;
+        let args: Vec<i64> = id.into_iter().collect();
 
         let res = stmt
-            .query_row([], |row| {
+            .query_row(rusqlite::params_from_iter(args), |row| {
                 let started_str: String = row.get(3)?;
                 let started_at = parse_db_time(&started_str).unwrap_or(DateTime::UNIX_EPOCH);
 

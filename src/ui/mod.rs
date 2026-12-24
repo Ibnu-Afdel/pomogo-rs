@@ -84,6 +84,15 @@ impl Clock for AppClock {
     }
 }
 
+/// What happened in the current normal focus cycle, for its recap.
+#[derive(Debug, Clone, Default)]
+pub struct CycleTally {
+    pub focus: Duration,
+    pub focus_segments: usize,
+    pub breaks: usize,
+    pub pauses: usize,
+}
+
 pub struct App {
     pub runner: Runner,
     pub clock: AppClock,
@@ -134,6 +143,7 @@ pub struct App {
     pub last_tick_wall: Option<DateTime<Utc>>,
     pub last_tick_mono: Instant,
     pub recap_info: Option<RecapInfo>,
+    pub cycle: CycleTally,
     /// Last seen mtime of Omarchy's colors.toml, for following `omarchy theme set`.
     pub omarchy_palette_mtime: Option<SystemTime>,
 
@@ -258,6 +268,7 @@ impl App {
             last_tick_wall: None,
             last_tick_mono: Instant::now(),
             recap_info: None,
+            cycle: CycleTally::default(),
             omarchy_palette_mtime: omarchy_colors_mtime(),
             wellness: Wellness::new(wellness_cfg),
             nudge: None,
@@ -449,6 +460,7 @@ impl App {
                         if self.runner.block.auto_advance {
                             // Autopilot keeps going; don't cover the clock.
                             self.set_status("Cycle complete. Nice work.");
+                            self.cycle = CycleTally::default();
                         } else {
                             self.show_recap_screen();
                         }
@@ -529,6 +541,9 @@ impl App {
             KeyCode::Char('y') => self.copy_stats_to_clipboard(),
             KeyCode::Char('s') => {
                 if !self.runner.timer.is_running {
+                    if self.runner.timer.state == SessionState::Idle {
+                        self.cycle = CycleTally::default();
+                    }
                     if self.selected_mode == Mode::Deep && self.db_store.is_some() {
                         let mut b_store = BlockStore {
                             id: 0,
@@ -560,6 +575,7 @@ impl App {
                         let _ = self.runner.timer.resume(&clock);
                     } else {
                         let _ = self.runner.timer.pause(&clock);
+                        self.cycle.pauses += 1;
                         if self.selected_mode == Mode::Deep {
                             if let (Some(id), Some(store)) = (self.current_block_id, &self.db_store) {
                                 let _ = store.increment_block_pauses(id);
@@ -1293,6 +1309,12 @@ impl App {
                 self.last_work_session_id = Some(sess.id);
             }
         }
+        if phase == SessionPhase::Work {
+            self.cycle.focus += duration.max(Duration::zero());
+            self.cycle.focus_segments += 1;
+        } else {
+            self.cycle.breaks += 1;
+        }
     }
 
     fn finish_block(&mut self, completed: bool) {
@@ -1329,18 +1351,36 @@ impl App {
         let sessions = self.db_store.as_ref().and_then(|s| {
             s.get_sessions(self.clock.now() - Duration::days(365), self.clock.now() + Duration::days(1)).ok()
         }).unwrap_or_default();
-        let s = calculate_stats(&sessions, Local::now(), None);
+        let streak = calculate_stats(&sessions, Local::now(), None).current_streak;
 
-        let info = RecapInfo {
-            total_focused: Duration::minutes(s.today_minutes as i64),
-            segments: self.runner.block.session_count,
-            breaks: (self.runner.block.session_count).saturating_sub(1),
-            pauses: 0,
-            streak: s.current_streak,
-            is_deep: self.selected_mode == Mode::Deep,
-            focus_score: 9,
+        let block = self
+            .current_block_id
+            .filter(|_| self.runner.block.mode == Mode::Deep)
+            .and_then(|id| self.db_store.as_ref()?.get_block(id).ok().flatten());
+        let info = match block {
+            // Deep focus: from the database, so it is right after a restore too.
+            Some(b) => {
+                let in_block: Vec<_> = sessions.iter().filter(|s| s.block_id == Some(b.id)).collect();
+                RecapInfo {
+                    total_focused: Duration::seconds(in_block.iter().map(|s| s.focused_secs()).sum()),
+                    segments: in_block.iter().filter(|s| s.session_type == "work").count(),
+                    breaks: in_block.iter().filter(|s| s.session_type != "work").count(),
+                    pauses: b.pauses.max(0) as usize,
+                    streak,
+                    is_deep: true,
+                }
+            }
+            None => RecapInfo {
+                total_focused: self.cycle.focus,
+                segments: self.cycle.focus_segments,
+                breaks: self.cycle.breaks,
+                pauses: self.cycle.pauses,
+                streak,
+                is_deep: false,
+            },
         };
         self.recap_info = Some(info);
+        self.cycle = CycleTally::default();
         self.input_mode = InputMode::RecapScreen;
     }
 

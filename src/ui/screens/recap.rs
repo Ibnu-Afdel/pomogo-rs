@@ -14,7 +14,6 @@ pub struct RecapInfo {
     pub pauses: usize,
     pub streak: usize,
     pub is_deep: bool,
-    pub focus_score: usize, // 0 - 10
 }
 
 pub fn render_recap(width: usize, height: usize, th: &Theme, info: &RecapInfo) -> String {
@@ -26,7 +25,7 @@ pub fn render_recap(width: usize, height: usize, th: &Theme, info: &RecapInfo) -
     let text_w = (if width > 12 { width - 12 } else { 34 }).clamp(34, 50);
 
     let title = ansi_bold_fg(accent_col, "✦ FOCUS CYCLE COMPLETE ✦");
-    let tone = ansi_fg(muted_col, recap_tone(info));
+    let tone = ansi_fg(muted_col, "Nice work. Take a moment before the next one.");
 
     let mode_str = if info.is_deep { "Deep Focus" } else { "Quick Focus" };
 
@@ -49,51 +48,23 @@ pub fn render_recap(width: usize, height: usize, th: &Theme, info: &RecapInfo) -
 
     let streak_str = format!("{} Days", info.streak);
 
-    let fill_blocks = info.focus_score.min(10);
-    let empty_blocks = 10 - fill_blocks;
-    let score_val = format!(
-        "{}{} {}/10",
-        "■".repeat(fill_blocks),
-        "□".repeat(empty_blocks),
-        info.focus_score
-    );
-
-    let mut lines = Vec::new();
-    lines.push(String::new());
-    lines.push(center_text(&title, text_w));
-    lines.push(center_text(&tone, text_w));
-    lines.push(String::new());
-    lines.push(center_text(&row("Mode", mode_str), text_w));
-    lines.push(center_text(&row("Time Focused", &time_str), text_w));
-    lines.push(center_text(
-        &row("Segments Done", &format!("{} Completed", info.segments)),
-        text_w,
-    ));
-    lines.push(center_text(&row("Breaks", &info.breaks.to_string()), text_w));
-    lines.push(center_text(&row("Pauses Taken", &info.pauses.to_string()), text_w));
-    lines.push(center_text(&row("Daily Streak", &streak_str), text_w));
-    lines.push(center_text(&row("Focus Score", &score_val), text_w));
-    lines.push(String::new());
-    lines.push(center_text(
-        &ansi_fg(muted_col, "Press [Enter] to dismiss"),
-        text_w,
-    ));
-    lines.push(String::new());
+    let lines = [
+        String::new(),
+        center_text(&title, text_w),
+        center_text(&tone, text_w),
+        String::new(),
+        center_text(&row("Mode", mode_str), text_w),
+        center_text(&row("Time Focused", &time_str), text_w),
+        center_text(&row("Focus Segments", &info.segments.to_string()), text_w),
+        center_text(&row("Breaks", &info.breaks.to_string()), text_w),
+        center_text(&row("Pauses Taken", &info.pauses.to_string()), text_w),
+        center_text(&row("Daily Streak", &streak_str), text_w),
+        String::new(),
+        center_text(&ansi_fg(muted_col, "Press [Enter] to dismiss"), text_w),
+        String::new(),
+    ];
 
     let content = lines.join("\n");
     let boxed = render_box(&content, border_col, BorderStyle::Rounded, 4, 1);
     place_center(width, height, &boxed)
 }
-
-fn recap_tone(info: &RecapInfo) -> &'static str {
-    if info.focus_score >= 9 {
-        "Flawless focus. Deep work mastery unlocked."
-    } else if info.focus_score >= 7 {
-        "Solid, steady flow. Great progress made."
-    } else if info.focus_score >= 5 {
-        "Good effort. Rest up before your next sprint."
-    } else {
-        "Session closed. Reflect, recharge, and return fresh."
-    }
-}
-

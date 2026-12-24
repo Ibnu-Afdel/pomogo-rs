@@ -436,3 +436,42 @@ fn the_end_of_deep_focus_runs_the_work_end_hook_only() {
     std::thread::sleep(std::time::Duration::from_millis(300));
     assert_eq!(hook_log(&log, 3), ["work_start", "work_end"]);
 }
+
+#[test]
+fn the_deep_focus_recap_shows_real_numbers() {
+    let mut t = test_app(test_config());
+    // 60 minutes: 25 focus, 5 break, 30 focus.
+    choose_deep_focus(&mut t, "60m");
+    t.press(KeyCode::Enter);
+    t.run_for(Duration::minutes(10));
+    t.press(KeyCode::Enter); // pause
+    t.run_for(Duration::minutes(1));
+    t.press(KeyCode::Enter); // resume
+    t.run_for(Duration::minutes(50));
+
+    let recap = t.app.recap_info.clone().expect("recap ready");
+    assert!(recap.is_deep);
+    assert_eq!(recap.total_focused, Duration::minutes(55));
+    assert_eq!(recap.segments, 2);
+    assert_eq!(recap.breaks, 1);
+    assert_eq!(recap.pauses, 1);
+}
+
+#[test]
+fn the_normal_focus_recap_counts_the_cycle() {
+    let cfg = Config { autopilot: false, sessions_before_long_break: 2, ..test_config() };
+    let mut t = test_app(cfg);
+    for _ in 0..2 {
+        t.press(KeyCode::Enter); // focus
+        t.run_for(Duration::minutes(25));
+        t.press(KeyCode::Enter); // break
+        t.run_for(Duration::minutes(15));
+    }
+    assert_eq!(t.app.input_mode, super::InputMode::RecapScreen);
+    let recap = t.app.recap_info.clone().unwrap();
+    assert!(!recap.is_deep);
+    assert_eq!(recap.total_focused, Duration::minutes(50));
+    assert_eq!(recap.segments, 2);
+    assert_eq!(recap.breaks, 2);
+    assert_eq!(recap.pauses, 0);
+}
