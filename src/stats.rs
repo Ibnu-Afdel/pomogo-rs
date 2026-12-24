@@ -172,12 +172,22 @@ fn secs_to_minutes(secs: i64) -> usize {
 
 /// Start of today in local time, as UTC.
 pub fn local_midnight_utc() -> DateTime<Utc> {
-    Local::now()
-        .date_naive()
-        .and_hms_opt(0, 0, 0)
+    local_day_start(Local::now().date_naive())
+}
+
+/// Midnight at the start of `day` in local time, as UTC.
+pub fn local_day_start(day: NaiveDate) -> DateTime<Utc> {
+    day.and_hms_opt(0, 0, 0)
         .and_then(|t| t.and_local_timezone(Local).earliest())
         .map(|t| t.with_timezone(&Utc))
-        .unwrap_or_else(Utc::now)
+        .unwrap_or_else(|| day.and_hms_opt(0, 0, 0).unwrap_or_default().and_utc())
+}
+
+/// The last moment of `day` in local time, as UTC, so a range that ends on
+/// `day` includes all of it.
+pub fn local_day_end(day: NaiveDate) -> DateTime<Utc> {
+    let next = day.succ_opt().unwrap_or(day);
+    local_day_start(next) - Duration::nanoseconds(1)
 }
 
 #[cfg(test)]
@@ -317,5 +327,17 @@ mod tests {
         let mut no_end = work(t, 1500, false, 0);
         no_end.ended_at = None;
         assert_eq!(calculate(&[no_end], now, None).today_minutes, 0);
+    }
+
+    #[test]
+    fn a_date_range_covers_whole_local_days() {
+        use chrono::NaiveDate;
+        let day = NaiveDate::from_ymd_opt(2026, 7, 15).unwrap();
+        let local = |h, m| Local.with_ymd_and_hms(2026, 7, 15, h, m, 0).unwrap().with_timezone(&Utc);
+        let next_midnight = Local.with_ymd_and_hms(2026, 7, 16, 0, 0, 0).unwrap().with_timezone(&Utc);
+        assert_eq!(local_day_start(day), local(0, 0));
+        let end = local_day_end(day);
+        assert!(end >= local(23, 59), "the end day is included");
+        assert!(end < next_midnight, "the next day is not");
     }
 }

@@ -74,8 +74,8 @@ pub fn generate_markdown_report(
     out.push_str("# PomoGo Focus Report\n\n");
     out.push_str(&format!(
         "Report Period: {} to {}\n\n",
-        start.format("%Y-%m-%d"),
-        end.format("%Y-%m-%d")
+        start.with_timezone(&chrono::Local).format("%Y-%m-%d"),
+        end.with_timezone(&chrono::Local).format("%Y-%m-%d")
     ));
 
     out.push_str("## Summary\n");
